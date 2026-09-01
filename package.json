@@ -1,9 +1,12 @@
 {
   "name": "pi-pwsh-notify",
-  "version": "0.4.2",
-  "description": "pi extension: PowerShell 7 shell for Windows with Claude Code-style background jobs — completion/server-ready notifications steered to the agent mid-turn (batched, never stale), blocking wait (Monitor-style), no polling, persistent cd",
+  "version": "0.5.0",
+  "description": "Foreground-first PowerShell 7 for pi on Windows with session-scoped background jobs, regex ready/wait, retryable steer notifications, complete logs, and persistent cd",
   "type": "module",
   "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "author": "oversk7",
   "repository": {
     "type": "git",
@@ -32,6 +35,11 @@
   "files": [
     "src"
   ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/run-tests.mts",
+    "check": "npm run typecheck && npm test"
+  },
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org"
@@ -40,5 +48,13 @@
     "@earendil-works/pi-coding-agent": ">=0.84.0",
     "@earendil-works/pi-tui": ">=0.84.0",
     "@sinclair/typebox": ">=0.30.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "0.84.4",
+    "@earendil-works/pi-tui": "0.84.4",
+    "@sinclair/typebox": "0.34.52",
+    "@types/node": "^24.0.0",
+    "jiti": "2.7.0",
+    "typescript": "7.0.2"
   }
 }

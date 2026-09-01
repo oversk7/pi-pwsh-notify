@@ -1,48 +1,50 @@
 /**
- * pi-pwsh-notify: PowerShell 7 shell for pi on Windows, with Claude Code-style
- * background jobs that auto-notify the agent — no polling.
+ * pi-pwsh-notify: foreground-first PowerShell 7 for pi on Windows, with
+ * explicit session-scoped background jobs and automatic notifications.
  *
- * Two tools:
- *  - `pwsh`     foreground execution (replaces built-in bash; cd persists between
- *               calls), or `run_in_background: true` for jobs that inject a
- *               <background-job-finished> notification on exit. A `notify_on`
- *               regex additionally injects a <background-job-ready> notification
- *               on first output match — covers dev servers that never exit.
- *  - `pwsh_job` output (incremental since last check) / wait (block until output
- *               matches a pattern or the job exits) / list / kill.
+ * `pwsh` streams short commands in the current tool call; setting
+ * run_in_background creates a managed job. `pwsh_job` provides incremental
+ * output, regex/exit waiting, listing, and process-tree termination.
  *
- * Notification delivery mirrors Claude Code, built on pi's official steering
- * channel: events are debounced into ONE custom message and sent with
- * deliverAs "steer" — pi injects it before the agent's next LLM call while it
- * is working (the model learns within seconds, mid-turn, never stale), and
- * triggerTurn wakes an idle agent. The debounce matters because pi's steering
- * queue drains one message per LLM call: without merging, N jobs finishing
- * together would cost N calls.
- *
- * Notifications are *custom* messages/entries, not fake user messages: the LLM
- * sees the full tagged text, the TUI renders a compact tool-result-like row.
- *
- * Commands are passed via -EncodedCommand (base64 UTF-16LE), so nested quoting
- * never breaks. grep/find built-ins are removed only when pi-fff's
- * ffgrep/fffind are present to take over searching.
+ * Notifications use bounded, retryable batches on Pi's steering channel.
+ * Commands use a fixed bootstrap plus BOM-less UTF-8 stdin, so source length
+ * and nested quoting never enter the Windows command line. Complete background
+ * logs are retained in a temporary directory while the in-memory tail stays
+ * bounded for the model and TUI.
  */
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolve as resolvePath } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import {
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	formatSize,
+	truncateTail,
+	type BashOperations,
+	type ExtensionAPI,
+	type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
+import { JobLog, LogStore } from "./logs.js";
+import { NotificationQueue, type NotificationKind } from "./notification-queue.js";
+import {
+	buildPowerShellScript,
+	killProcessTree,
+	resolvePowerShell7,
+	spawnPowerShell,
+	type PowerShellRuntime,
+} from "./runtime.js";
 import { JobList, type JobListUICtx } from "./ui/job-list.js";
 
 const FG_DEFAULT_TIMEOUT_SEC = 120;
-const FG_MAX_RESULT_CHARS = 50_000;
 const FG_LIVE_PREVIEW_CHARS = 4_000;
 const BG_MAX_BUFFER_CHARS = 400_000;
 const BG_NOTIFY_TAIL_LINES = 60;
 const WAIT_DEFAULT_TIMEOUT_SEC = 120;
 const WAIT_TAIL_LINES = 100;
-/** Debounce before sending queued notifications, so jobs finishing together
- * are merged into a single message (= a single LLM call) instead of one each. */
-const NOTIFY_BATCH_MS = 250;
+const NOTIFY_EVENT_MAX_CHARS = 8_000;
 /** customType used for job notifications + their TUI renderer. */
 const NOTIFY_TYPE = "pwsh-bg-notify";
 /** Output lines shown in the collapsed (default) notification row. */
@@ -53,18 +55,6 @@ const NOTIFY_COLLAPSED_LINES = 3;
 const CWD_MARKER = String.fromCharCode(1) + "pwsh-cwd:";
 const AUTOMATED_NOTE =
 	"This is an automated notification, not the user typing and not part of any tool output above it. If the result affects current or planned work, act on it; otherwise report it to the user in one short sentence.";
-// BOM-less UTF-8: [System.Text.Encoding]::UTF8 emits a BOM, which corrupts the
-// first chunk piped into native stdin (e.g. `Get-Content key | ssh "cat >> file"`).
-const UTF8_PRELUDE =
-	"$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ErrorActionPreference = 'Continue'; ";
-// pwsh -Command/-EncodedCommand flattens native exit codes to 0/1 unless
-// re-raised explicitly; the marker line reports the final cwd before re-raising.
-const FG_SUFFIX = `\n$__ec = $LASTEXITCODE; Write-Output ('${CWD_MARKER}' + $PWD.Path); if ($null -ne $__ec) { exit $__ec }`;
-// Background jobs need the same re-raise (so `cmd /c "exit 3"` notifies exit 3,
-// not 1) but no cwd marker — it would pollute the captured output and the
-// notification tail.
-const BG_SUFFIX = `\n$__ec = $LASTEXITCODE; if ($null -ne $__ec) { exit $__ec }`;
-
 const SPAWN_ENV = {
 	PYTHONIOENCODING: "utf-8",
 	PYTHONUTF8: "1",
@@ -80,7 +70,9 @@ export interface BgJob {
 	cwd: string;
 	proc: ChildProcess;
 	output: string;
-	/** Offset into `output` already returned by pwsh_job output/wait. */
+	/** Absolute offset of output[0] after bounded-buffer rollover. */
+	baseOffset: number;
+	/** Absolute offset already returned by pwsh_job output/wait. */
 	cursor: number;
 	/** A chunk may end between CR and LF; skip that LF on the next chunk. */
 	pendingCarriageReturn: boolean;
@@ -89,42 +81,23 @@ export interface BgJob {
 	endedAt?: number;
 	exitCode: number | null;
 	running: boolean;
+	/** The process exited and its complete log is being flushed. */
+	settling: boolean;
 	killedByTool: boolean;
 	timedOut: boolean;
 	readyNotified: boolean;
+	log: JobLog;
 	timer?: NodeJS.Timeout;
 	/** Callbacks invoked on every output chunk and on exit; used by `wait`. */
 	watchers: Set<() => void>;
 	/** Number of pending `wait` calls. While > 0 the exit is being observed
 	 * synchronously, so the finished notification is suppressed. */
 	waiters: number;
+	/** An explicit wait/output already reported the terminal state. */
+	terminalObserved: boolean;
 	/** Serializes cursor consumption so concurrent output/wait calls never
 	 * split or steal each other's "new output". */
 	mutex: Promise<void>;
-}
-
-function findShell(): string {
-	for (const exe of ["pwsh.exe", "powershell.exe"]) {
-		const r = spawnSync("where.exe", [exe], { windowsHide: true });
-		if (r.status === 0) return exe;
-	}
-	throw new Error("Neither pwsh.exe nor powershell.exe found on PATH");
-}
-
-function killTree(pid: number): void {
-	spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true });
-}
-
-/** -EncodedCommand keeps arbitrary quoting intact (no arg-string reparsing). */
-function shellArgs(script: string): string[] {
-	return [
-		"-NoProfile",
-		"-NonInteractive",
-		"-ExecutionPolicy",
-		"Bypass",
-		"-EncodedCommand",
-		Buffer.from(script, "utf16le").toString("base64"),
-	];
 }
 
 /** Trailing `&` creates a PowerShell job that dies with the wrapper process. */
@@ -152,6 +125,16 @@ function tailChars(text: string, n: number): string {
 	return text.length <= n ? text : text.slice(text.length - n);
 }
 
+function boundedToolTail(text: string, maxLines: number): string {
+	return truncateTail(text, { maxLines, maxBytes: DEFAULT_MAX_BYTES }).content;
+}
+
+function samePath(left: string, right: string): boolean {
+	const a = resolvePath(left);
+	const b = resolvePath(right);
+	return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 function statusOf(job: BgJob): string {
 	if (job.running) return "running";
 	if (job.timedOut) return "timeout (killed)";
@@ -163,13 +146,14 @@ function textResult(text: string) {
 	return { content: [{ type: "text" as const, text }], details: undefined };
 }
 
-/** Atomically read-and-advance a job's output cursor. Concurrent output/wait
- * calls queue on job.mutex so none of them splits another's "new output". */
-function consumeCursor(job: BgJob): Promise<string> {
+/** Atomically read-and-advance a job's absolute output cursor. */
+function consumeCursor(job: BgJob): Promise<{ text: string; missed: boolean }> {
 	const next = job.mutex.then(() => {
-		const fresh = job.output.slice(job.cursor);
-		job.cursor = job.output.length;
-		return fresh;
+		const missed = job.cursor < job.baseOffset;
+		const start = Math.max(job.cursor, job.baseOffset);
+		const text = job.output.slice(start - job.baseOffset);
+		job.cursor = job.baseOffset + job.output.length;
+		return { text, missed };
 	});
 	job.mutex = next.then(
 		() => undefined,
@@ -205,27 +189,116 @@ interface NotifyBatch {
 	jobs: NotifyDetails[];
 }
 
-/** A queued notification: LLM text block + its TUI row. */
-interface PendingNotify {
-	content: string;
-	details: NotifyDetails;
-}
-
 export default function pwshNotifyExtension(pi: ExtensionAPI) {
-	let shell: string | undefined;
+	let runtime: PowerShellRuntime | undefined;
+	let runtimeError: string | undefined;
+	let runtimeWarningShown = false;
 	/** Persisted working directory: cd survives across pwsh calls. */
 	let currentCwd: string | undefined;
 	const jobs = new Map<string, BgJob>();
+	const logs = new LogStore();
 	let jobCounter = 0;
 	// Claude Code-style job list + viewer: →/Tab at an empty prompt enters the
 	// list, Enter opens a job's live output overlay, x twice kills it. (↓/← are
 	// left to pi-subagents' fleet view so both lists can coexist.)
 	const jobList = new JobList(jobs, (job) => {
-		job.killedByTool = true;
-		if (job.proc.pid) killTree(job.proc.pid);
+		if (!job.proc.pid) return;
+		try {
+			killProcessTree(job.proc.pid);
+			job.killedByTool = true;
+		} catch (error) {
+			uiCtx?.ui.notify(`Failed to kill ${job.id}: ${String(error)}`, "error");
+		}
 	});
 	// Foreground pwsh calls serialize here (see the foreground branch below).
 	let foregroundChain: Promise<void> = Promise.resolve();
+
+	function detectRuntime(): PowerShellRuntime | undefined {
+		try {
+			runtime = resolvePowerShell7();
+			runtimeError = undefined;
+			return runtime;
+		} catch (error) {
+			runtime = undefined;
+			runtimeError = error instanceof Error ? error.message : String(error);
+			return undefined;
+		}
+	}
+
+	function requireRuntime(): PowerShellRuntime {
+		const detected = runtime ?? detectRuntime();
+		if (!detected) throw new Error(runtimeError ?? "PowerShell 7 is unavailable");
+		return detected;
+	}
+
+	function buildToolEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
+		const env: NodeJS.ProcessEnv = { ...process.env, ...SPAWN_ENV };
+		const set = (name: string, value: string | undefined) => {
+			if (value) env[name] = value;
+			else delete env[name];
+		};
+		try {
+			set("PI_SESSION_ID", ctx.sessionManager.getSessionId());
+			set("PI_SESSION_FILE", ctx.sessionManager.getSessionFile());
+		} catch {
+			set("PI_SESSION_ID", undefined);
+			set("PI_SESSION_FILE", undefined);
+		}
+		set("PI_PROVIDER", ctx.model?.provider);
+		set("PI_MODEL", ctx.model?.id);
+		set("PI_REASONING_LEVEL", ctx.thinkingLevel);
+		return env;
+	}
+
+	function createUserPowerShellOperations(detected: PowerShellRuntime): BashOperations {
+		return {
+			exec(command, cwd, options) {
+				if (currentCwd && !existsSync(currentCwd)) currentCwd = undefined;
+				const proc = spawnPowerShell(detected.executable, buildPowerShellScript(command), {
+					cwd: currentCwd ?? cwd,
+					env: { ...process.env, ...SPAWN_ENV, ...options.env },
+				});
+				return new Promise<{ exitCode: number | null }>((resolve, reject) => {
+					let settled = false;
+					let timer: NodeJS.Timeout | undefined;
+					let cleanupError: unknown;
+					const stop = () => {
+						if (!proc.pid) return;
+						try {
+							killProcessTree(proc.pid);
+						} catch (error) {
+							cleanupError = error;
+						}
+					};
+					const onAbort = () => stop();
+					if (options.timeout && options.timeout > 0) {
+						timer = setTimeout(stop, options.timeout);
+						timer.unref?.();
+					}
+					options.signal?.addEventListener("abort", onAbort, { once: true });
+					proc.stdout?.on("data", options.onData);
+					proc.stderr?.on("data", options.onData);
+					const cleanup = () => {
+						if (timer) clearTimeout(timer);
+						options.signal?.removeEventListener("abort", onAbort);
+					};
+					proc.on("error", (error) => {
+						if (settled) return;
+						settled = true;
+						cleanup();
+						reject(error);
+					});
+					proc.on("close", (exitCode) => {
+						if (settled) return;
+						settled = true;
+						cleanup();
+						if (cleanupError) reject(cleanupError);
+						else resolve({ exitCode });
+					});
+				});
+			},
+		};
+	}
 
 	// ------------------------------------------------------------------
 	// Footer status: "1 bg job running" while background jobs are alive,
@@ -248,6 +321,12 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 	}
 	pi.on("session_start", (_event, ctx) => {
 		uiCtx = ctx;
+		logs.pruneOldLogs();
+		detectRuntime();
+		if (!runtime && ctx.hasUI && !runtimeWarningShown) {
+			runtimeWarningShown = true;
+			ctx.ui.notify(`${runtimeError} Built-in bash remains available.`, "warning");
+		}
 		updateRunningStatus();
 	});
 	// Full UI context (widgets, terminal input, overlays) is only available
@@ -258,58 +337,55 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 	});
 
 	// ------------------------------------------------------------------
-	// Notification queue. Job events are debounced briefly and merged into a
-	// single custom message, then handed to pi's steering channel: while the
-	// agent is streaming, deliverAs "steer" injects the message before its
-	// next LLM call (mid-turn, Claude Code style — never stale news after the
-	// turn); when idle, triggerTurn wakes it. Merging matters because the
-	// steering queue drains one message per LLM call.
+	// Notification queue: bounded batches, finite retry, and cancellation when
+	// an explicit pwsh_job call observes the same state before delivery.
 	// ------------------------------------------------------------------
-	const pending: PendingNotify[] = [];
-	let flushTimer: NodeJS.Timeout | undefined;
-
-	function flushNotifications(): void {
-		if (flushTimer) {
-			clearTimeout(flushTimer);
-			flushTimer = undefined;
-		}
-		const batch = pending.splice(0, pending.length);
-		if (batch.length === 0) return;
-		try {
-			// A custom message keeps the LLM payload identical while letting the
-			// TUI show compact status rows.
+	const notifications = new NotificationQueue<NotifyDetails>(
+		(batch) => {
 			pi.sendMessage<NotifyBatch>(
 				{
 					customType: NOTIFY_TYPE,
-					content: [...batch.map((b) => b.content), AUTOMATED_NOTE].join("\n"),
+					content: [...batch.map((item) => item.content), AUTOMATED_NOTE].join("\n"),
 					display: true,
-					details: { jobs: batch.map((b) => b.details) },
+					details: { jobs: batch.map((item) => item.details) },
 				},
 				{ deliverAs: "steer", triggerTurn: true },
 			);
-		} catch {
-			// The session may already be gone in print/RPC mode; a failed
-			// notification must not affect the job itself.
-		}
-	}
+		},
+		{
+			onDrop: (error, count) => {
+				const message = `Dropped ${count} background-job notification${count === 1 ? "" : "s"} after retries: ${String(error)}`;
+				console.error(`[pi-pwsh-notify] ${message}`);
+				try {
+					uiCtx?.ui.notify(message, "error");
+				} catch {}
+			},
+		},
+	);
 
 	function queueNotify(
 		job: BgJob,
-		tag: string,
+		kind: NotificationKind,
 		headline: string,
 		output: string,
 		status: string,
 		ok: boolean,
 		dur: string,
 	): void {
-		pending.push({
-			content: [`<${tag} id="${job.id}">`, headline, `Command: ${job.command}`, output, `</${tag}>`].join("\n"),
-			details: { id: job.id, name: job.name, status, ok, duration: dur, command: job.command, output },
+		const tag = kind === "ready" ? "background-job-ready" : "background-job-finished";
+		const command = ellipsize(job.command, 1_000);
+		const wrapperChars = headline.length + command.length + tag.length * 2 + 80;
+		const maxOutput = Math.max(500, NOTIFY_EVENT_MAX_CHARS - wrapperChars);
+		const boundedOutput = output.length <= maxOutput
+			? output
+			: `[notification output truncated; full log: ${job.log.path}]\n${tailChars(output, maxOutput)}`;
+		const content = [`<${tag} id="${job.id}">`, headline, `Command: ${command}`, boundedOutput, `</${tag}>`].join("\n");
+		notifications.enqueue({
+			jobId: job.id,
+			kind,
+			content,
+			details: { id: job.id, name: job.name, status, ok, duration: dur, command, output: boundedOutput },
 		});
-		if (!flushTimer) {
-			flushTimer = setTimeout(flushNotifications, NOTIFY_BATCH_MS);
-			flushTimer.unref?.();
-		}
 	}
 
 	// ------------------------------------------------------------------
@@ -368,18 +444,24 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 	// extensions (e.g. pi-claude-style-tools) re-register the default-hidden
 	// built-ins to attach custom renderers, which re-activates them as a side
 	// effect — so pruning must run on every session/agent start, not just once.
-	// bash is always removed (pwsh replaces it); grep/find only when pi-fff's
-	// indexed search tools are present to take over.
+	// bash is removed only after a validated PowerShell 7 runtime is available.
+	// If detection fails, our tools are deactivated and the built-in shell stays.
 	// ------------------------------------------------------------------
 	const prune = () => {
 		const active = pi.getActiveTools();
-		const hide = new Set(["bash"]);
-		if (active.includes("ffgrep") || active.includes("fffind")) {
-			hide.add("grep");
-			hide.add("find");
+		const hide = new Set<string>();
+		if (runtime) {
+			hide.add("bash");
+			if (active.includes("ffgrep") || active.includes("fffind")) {
+				hide.add("grep");
+				hide.add("find");
+			}
+		} else {
+			hide.add("pwsh");
+			hide.add("pwsh_job");
 		}
-		if (active.some((t) => hide.has(t))) {
-			pi.setActiveTools(active.filter((t) => !hide.has(t)));
+		if (active.some((tool) => hide.has(tool))) {
+			pi.setActiveTools(active.filter((tool) => !hide.has(tool)));
 		}
 	};
 	pi.on("session_start", prune);
@@ -395,7 +477,7 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 		for (const job of jobs.values()) {
 			if (job.running && job.proc.pid) {
 				try {
-					killTree(job.proc.pid);
+					killProcessTree(job.proc.pid);
 				} catch {}
 			}
 		}
@@ -416,18 +498,35 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 	// they belong to this session and a fresh extension instance cannot take
 	// them over — and unregister everything registered above so repeated
 	// reloads don't accumulate listeners, timers, or widgets.
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", async () => {
 		shutdown = true;
 		reap();
 		process.off("exit", reap);
 		for (const sig of SIGNALS) process.off(sig, onSignal);
 		jobList.dispose();
+		notifications.dispose();
 		uiCtx = undefined;
-		if (flushTimer) {
-			clearTimeout(flushTimer);
-			flushTimer = undefined;
-		}
-		pending.length = 0;
+		const runningJobs = [...jobs.values()].filter((job) => job.running);
+		await Promise.all(
+			runningJobs.map(
+				(job) =>
+					new Promise<void>((resolve) => {
+						let done = false;
+						const finish = () => {
+							if (done) return;
+							done = true;
+							clearTimeout(timer);
+							job.proc.off("close", finish);
+							resolve();
+						};
+						const timer = setTimeout(finish, 2_000);
+						job.proc.once("close", finish);
+						if (!job.running || job.settling) finish();
+					}),
+			),
+		);
+		await Promise.all([...jobs.values()].map((job) => job.log.close()));
+		logs.release();
 	});
 
 	function notifyFinished(job: BgJob): void {
@@ -437,9 +536,9 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 		const status = statusOf(job);
 		queueNotify(
 			job,
-			"background-job-finished",
+			"finished",
 			`Job ${label} — status: ${status}, runtime ${dur}`,
-			`--- output tail (last ${BG_NOTIFY_TAIL_LINES} lines) ---\n${out || "(no output)"}`,
+			`--- output tail (last ${BG_NOTIFY_TAIL_LINES} lines) ---\n${out || "(no output)"}\nFull log: ${job.log.path}${job.log.error ? `\nLog error: ${job.log.error}` : ""}`,
 			status,
 			!job.timedOut && !job.killedByTool && job.exitCode === 0,
 			dur,
@@ -451,7 +550,7 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 		const label = job.name ? `${job.id} (${job.name})` : job.id;
 		queueNotify(
 			job,
-			"background-job-ready",
+			"ready",
 			`Job ${label} is ready — output matched notify_on after ${dur}; the process keeps running.`,
 			`Matched: ${matchedLine}`,
 			"ready",
@@ -459,6 +558,14 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 			dur,
 		);
 	}
+
+	// Keep user-entered ! / !! commands on the same validated PowerShell 7
+	// runtime. If detection failed, return nothing and let Pi use built-in bash.
+	pi.on("user_bash", () => {
+		const detected = runtime ?? detectRuntime();
+		if (!detected) return;
+		return { operations: createUserPowerShellOperations(detected) };
+	});
 
 	// ------------------------------------------------------------------
 	// pwsh: foreground execution, or background with run_in_background
@@ -497,13 +604,13 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 		}),
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			uiCtx = ctx;
-			shell ??= findShell();
+			const detected = requireRuntime();
 			rejectTrailingAmpersand(params.command);
-			if (currentCwd && !existsSync(currentCwd)) currentCwd = undefined;
-			const cwd = currentCwd ?? ctx.cwd;
 
 			// ---------- background ----------
 			if (params.run_in_background) {
+				if (currentCwd && !existsSync(currentCwd)) currentCwd = undefined;
+				const cwd = currentCwd ?? ctx.cwd;
 				let readyRegex: RegExp | undefined;
 				if (params.notify_on) {
 					try {
@@ -513,11 +620,10 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 					}
 				}
 				const id = `bg-${++jobCounter}`;
-				const proc = spawn(shell, shellArgs(UTF8_PRELUDE + params.command + BG_SUFFIX), {
+				const log = logs.createJobLog(id);
+				const proc = spawnPowerShell(detected.executable, buildPowerShellScript(params.command), {
 					cwd,
-					windowsHide: true,
-					stdio: ["ignore", "pipe", "pipe"],
-					env: { ...process.env, ...SPAWN_ENV },
+					env: buildToolEnv(ctx),
 				});
 				const job: BgJob = {
 					id,
@@ -526,129 +632,157 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 					cwd,
 					proc,
 					output: "",
+					baseOffset: 0,
 					cursor: 0,
 					pendingCarriageReturn: false,
 					truncated: false,
 					startedAt: Date.now(),
 					exitCode: null,
 					running: true,
+					settling: false,
 					killedByTool: false,
 					timedOut: false,
 					readyNotified: false,
+					log,
 					watchers: new Set(),
 					waiters: 0,
+					terminalObserved: false,
 					mutex: Promise.resolve(),
 				};
-				const append = (chunk: Buffer) => {
-					// PowerShell writes CRLF on Windows. A raw CR in a TUI render moves
-					// the terminal cursor to column zero, which can overwrite the overlay
-					// border and make all content appear blank. Treat bare CR progress
-					// updates as line breaks too. Handle CRLF split across chunk boundaries.
-					let text = chunk.toString("utf8");
+				const appendText = (decoded: string) => {
+					let text = decoded;
 					if (job.pendingCarriageReturn) {
 						if (text.startsWith("\n")) text = text.slice(1);
 						job.pendingCarriageReturn = false;
 					}
 					job.pendingCarriageReturn = text.endsWith("\r");
-					job.output += text.replace(/\r\n?/g, "\n");
+					text = text.replace(/\r\n?/g, "\n");
+					if (!text) return;
+					job.log.write(text);
+					job.output += text;
 					if (job.output.length > BG_MAX_BUFFER_CHARS) {
 						const dropped = job.output.length - BG_MAX_BUFFER_CHARS;
 						job.output = job.output.slice(dropped);
-						job.cursor = Math.max(0, job.cursor - dropped);
+						job.baseOffset += dropped;
 						job.truncated = true;
 					}
 					if (readyRegex && !job.readyNotified) {
-						const m = readyRegex.exec(job.output);
-						if (m) {
+						const match = readyRegex.exec(job.output);
+						if (match) {
 							job.readyNotified = true;
-							notifyReady(job, lineAt(job.output, m.index));
+							notifyReady(job, lineAt(job.output, match.index));
 						}
 					}
-					for (const w of [...job.watchers]) w();
+					for (const watcher of [...job.watchers]) watcher();
 				};
-				proc.stdout?.on("data", append);
-				proc.stderr?.on("data", append);
+				const stdoutDecoder = new StringDecoder("utf8");
+				const stderrDecoder = new StringDecoder("utf8");
+				proc.stdout?.on("data", (chunk: Buffer) => appendText(stdoutDecoder.write(chunk)));
+				proc.stderr?.on("data", (chunk: Buffer) => appendText(stderrDecoder.write(chunk)));
+				proc.stdout?.on("end", () => appendText(stdoutDecoder.end()));
+				proc.stderr?.on("end", () => appendText(stderrDecoder.end()));
 				if (params.timeout && params.timeout > 0) {
 					job.timer = setTimeout(() => {
 						if (job.running && proc.pid) {
 							job.timedOut = true;
-							killTree(proc.pid);
+							try {
+								killProcessTree(proc.pid);
+							} catch (error) {
+								appendText(`\n[kill error] ${String(error)}\n`);
+							}
 						}
 					}, params.timeout * 1000);
 					job.timer.unref?.();
 				}
-				const onExit = (annotate?: () => void) => {
-					if (!job.running) return;
-					job.running = false;
+				const onExit = async (annotate?: () => void) => {
+					if (!job.running || job.settling) return;
+					job.settling = true;
 					job.endedAt = Date.now();
 					annotate?.();
 					if (job.timer) clearTimeout(job.timer);
-					// The session may already be gone: reap() kills the tree synchronously,
-					// but the close event arrives on a later tick, after session_shutdown
-					// has run — notifying then would leak into the next session.
-					if (shutdown) return;
-					// An in-flight `wait` observes the exit and returns it directly;
-					// a finished notification on top would be redundant.
-					const observed = job.waiters > 0;
-					for (const w of [...job.watchers]) w();
-					if (!job.killedByTool && !observed) notifyFinished(job);
+					await job.log.close();
+					job.running = false;
+					job.settling = false;
+					const observed = job.waiters > 0 || job.terminalObserved;
+					for (const watcher of [...job.watchers]) watcher();
+					if (!shutdown && !job.killedByTool && !observed) notifyFinished(job);
 					updateRunningStatus();
 				};
-				proc.on("error", (err) =>
-					onExit(() => {
-						job.output += `\n[spawn error] ${err.message}`;
-					}),
-				);
-				proc.on("close", (code) =>
-					onExit(() => {
+				proc.on("error", (err) => {
+					void onExit(() => appendText(`\n[spawn error] ${err.message}\n`));
+				});
+				proc.on("close", (code) => {
+					void onExit(() => {
 						job.exitCode = code;
-					}),
-				);
+					});
+				});
 				jobs.set(id, job);
 				updateRunningStatus();
 				return textResult(
 					`Started background job ${id}${params.name ? ` (${params.name})` : ""}, PID ${proc.pid}. You will be notified automatically${
 						readyRegex ? " when the output matches notify_on and" : ""
-					} when it finishes.`,
+					} when it finishes. Full log: ${job.log.path}`,
 				);
 			}
 
 			// ---------- foreground ----------
-			// Foreground calls serialize on a promise chain: cd persistence is
-			// session-wide state, so concurrent foreground calls would race on
-			// the final cwd. Background jobs bypass the chain (they never
-			// touch currentCwd).
+			// Resolve cwd only after this call reaches the queue. That guarantees a
+			// preceding concurrent `cd` is visible to the next command.
 			const timeoutSec = params.timeout ?? FG_DEFAULT_TIMEOUT_SEC;
 			const exec = () => {
 				if (signal?.aborted) return Promise.reject(new Error("command aborted"));
+				if (currentCwd && !existsSync(currentCwd)) currentCwd = undefined;
+				const cwd = currentCwd ?? ctx.cwd;
 				return new Promise<ReturnType<typeof textResult>>((resolve, reject) => {
-					const proc = spawn(shell!, shellArgs(UTF8_PRELUDE + params.command + FG_SUFFIX), {
-						cwd,
-						windowsHide: true,
-						stdio: ["ignore", "pipe", "pipe"],
-						env: { ...process.env, ...SPAWN_ENV },
-					});
+					const proc = spawnPowerShell(
+						detected.executable,
+						buildPowerShellScript(params.command, CWD_MARKER),
+						{ cwd, env: buildToolEnv(ctx) },
+					);
 					let out = "";
+					let pendingCarriageReturn = false;
 					let timedOut = false;
 					let aborted = false;
+					let killError: string | undefined;
+					const stop = () => {
+						if (!proc.pid) return;
+						try {
+							killProcessTree(proc.pid);
+						} catch (error) {
+							killError = String(error);
+						}
+					};
 					const timer =
 						timeoutSec > 0
 							? setTimeout(() => {
 									timedOut = true;
-									if (proc.pid) killTree(proc.pid);
+									stop();
 								}, timeoutSec * 1000)
 							: undefined;
+					timer?.unref?.();
 					const onAbort = () => {
 						aborted = true;
-						if (proc.pid) killTree(proc.pid);
+						stop();
 					};
 					signal?.addEventListener("abort", onAbort, { once: true });
-					const append = (chunk: Buffer) => {
-						out += chunk.toString("utf8");
+					const appendText = (decoded: string) => {
+						let text = decoded;
+						if (pendingCarriageReturn) {
+							if (text.startsWith("\n")) text = text.slice(1);
+							pendingCarriageReturn = false;
+						}
+						pendingCarriageReturn = text.endsWith("\r");
+						text = text.replace(/\r\n?/g, "\n");
+						if (!text) return;
+						out += text;
 						onUpdate?.(textResult(tailChars(out, FG_LIVE_PREVIEW_CHARS)));
 					};
-					proc.stdout?.on("data", append);
-					proc.stderr?.on("data", append);
+					const stdoutDecoder = new StringDecoder("utf8");
+					const stderrDecoder = new StringDecoder("utf8");
+					proc.stdout?.on("data", (chunk: Buffer) => appendText(stdoutDecoder.write(chunk)));
+					proc.stderr?.on("data", (chunk: Buffer) => appendText(stderrDecoder.write(chunk)));
+					proc.stdout?.on("end", () => appendText(stdoutDecoder.end()));
+					proc.stderr?.on("end", () => appendText(stderrDecoder.end()));
 					const cleanup = () => {
 						if (timer) clearTimeout(timer);
 						signal?.removeEventListener("abort", onAbort);
@@ -660,19 +794,25 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 					proc.on("close", (code) => {
 						cleanup();
 						const notes: string[] = [];
-						// Extract the cwd marker line (absent if the command exited early).
 						let text = out;
-						const mi = text.lastIndexOf(CWD_MARKER);
-						if (mi >= 0) {
-							const le = text.indexOf("\n", mi);
-							const dir = text.slice(mi + CWD_MARKER.length, le === -1 ? undefined : le).trim();
-							text = text.slice(0, mi) + (le === -1 ? "" : text.slice(le + 1));
-							if (dir && dir !== cwd) notes.push(`cwd is now ${dir}`);
-							if (dir) currentCwd = dir;
+						const markerIndex = text.lastIndexOf(CWD_MARKER);
+						if (markerIndex >= 0) {
+							const lineEnd = text.indexOf("\n", markerIndex);
+							const dir = text
+								.slice(markerIndex + CWD_MARKER.length, lineEnd === -1 ? undefined : lineEnd)
+								.trim();
+							text = text.slice(0, markerIndex) + (lineEnd === -1 ? "" : text.slice(lineEnd + 1));
+							if (dir && !samePath(dir, cwd)) notes.push(`cwd is now ${dir}`);
+							if (dir) currentCwd = resolvePath(dir);
 						}
 						text = text.trim();
-						if (text.length > FG_MAX_RESULT_CHARS) {
-							text = `[output truncated, showing tail]\n${tailChars(text, FG_MAX_RESULT_CHARS)}`;
+						const truncation = truncateTail(text, {
+							maxBytes: DEFAULT_MAX_BYTES,
+							maxLines: DEFAULT_MAX_LINES,
+						});
+						if (truncation.truncated) {
+							const fullOutputPath = logs.writeForeground(text);
+							text = `[output truncated: showing ${truncation.outputLines} of ${truncation.totalLines} lines, ${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}]\n${truncation.content}\n\nFull output: ${fullOutputPath}`;
 						}
 						if (timedOut)
 							notes.push(
@@ -680,6 +820,7 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 							);
 						else if (aborted) notes.push("command aborted");
 						else if (code !== 0) notes.push(`exit code: ${code}`);
+						if (killError) notes.push(`process-tree cleanup error: ${killError}`);
 						if (notes.length > 0) text = text ? `${text}\n\n${notes.join("; ")}` : notes.join("; ");
 						resolve(textResult(text || "(no output)"));
 					});
@@ -703,7 +844,7 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 		name: "pwsh_job",
 		label: "pwsh_job",
 		description:
-			'Manage background jobs started with pwsh run_in_background. action "output": return output produced since the previous check (lines caps it; lines=0 returns the full captured buffer). action "wait": block until the job\'s unseen output matches pattern (regex), or the job exits, or timeout seconds pass (default ' +
+			'Manage background jobs started with pwsh run_in_background. action "output": return bounded output produced since the previous check (lines caps it; lines=0 uses the standard 2,000-line/50KB tool limit). The complete log path is always returned. action "wait": block until the job\'s unseen output matches pattern (regex), or the job exits, or timeout seconds pass (default ' +
 			WAIT_DEFAULT_TIMEOUT_SEC +
 			') — use when you cannot proceed without the result, instead of polling output. action "list": all jobs with status. action "kill": kill the job and its process tree — no completion notification for jobs you kill.',
 		promptSnippet: "Background job output / wait / list / kill",
@@ -716,7 +857,10 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 			]),
 			id: Type.Optional(Type.String({ description: "Job id, e.g. bg-1 (required for output, wait and kill)" })),
 			lines: Type.Optional(
-				Type.Number({ description: "output only: max tail lines to return (default 100, 0 = full buffer)" }),
+				Type.Number({
+					minimum: 0,
+					description: "output only: max tail lines to return (default 100, 0 = standard 2,000-line/50KB limit)",
+				}),
 			),
 			pattern: Type.Optional(
 				Type.String({
@@ -748,9 +892,11 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 			}
 			if (params.action === "kill") {
 				if (!job.running) return textResult(`${job.id} already finished (${statusOf(job)}).`);
+				if (!job.proc.pid) throw new Error(`${job.id} has no process id to terminate.`);
+				killProcessTree(job.proc.pid);
 				job.killedByTool = true;
-				if (job.proc.pid) killTree(job.proc.pid);
-				return textResult(`Killed ${job.id} (PID ${job.proc.pid}).`);
+				notifications.cancel(job.id);
+				return textResult(`Killed ${job.id} (PID ${job.proc.pid}). Full log: ${job.log.path}`);
 			}
 			if (params.action === "wait") {
 				let regex: RegExp | undefined;
@@ -780,9 +926,11 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 					};
 					const check = () => {
 						if (regex) {
-							const m = regex.exec(job.output.slice(startCursor));
-							if (m) {
-								matchedLine = lineAt(job.output, startCursor + m.index);
+							const visibleStart = Math.max(startCursor, job.baseOffset);
+							const relativeStart = visibleStart - job.baseOffset;
+							const match = regex.exec(job.output.slice(relativeStart));
+							if (match) {
+								matchedLine = lineAt(job.output, relativeStart + match.index);
 								return finish("matched");
 							}
 						}
@@ -798,7 +946,10 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 					signal?.addEventListener("abort", onAbort, { once: true });
 					check(); // the condition may already hold (buffered match / already exited)
 				});
+				if (outcome === "exited") job.terminalObserved = true;
 				const fresh = await consumeCursor(job);
+				if (outcome === "exited") notifications.cancel(job.id, ["finished"]);
+				if (outcome === "matched") notifications.cancel(job.id, ["ready"]);
 				const dur = fmtDuration((job.endedAt ?? Date.now()) - job.startedAt);
 				const head =
 					outcome === "matched"
@@ -808,18 +959,30 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 							: outcome === "timeout"
 								? `${job.id} — wait timed out after ${timeoutSec}s, job still ${statusOf(job)} (runtime ${dur})`
 								: `${job.id} — wait aborted, job still ${statusOf(job)}`;
-				const body = tailLines(fresh, WAIT_TAIL_LINES).trim();
-				return textResult(`${head}\n--- output since last check ---\n${body || "(no output)"}`);
+				const body = boundedToolTail(fresh.text, WAIT_TAIL_LINES).trim();
+				const rollover = fresh.missed ? "\n[Some unseen output rolled out of memory; use the full log.]" : "";
+				return textResult(
+					`${head}\n--- output since last check ---\n${body || "(no output)"}${rollover}\nFull log: ${job.log.path}`,
+				);
 			}
 			// action === "output": incremental since the previous check
 			const n = params.lines ?? 100;
 			const fresh = await consumeCursor(job);
-			const body = n === 0 ? job.output : tailLines(fresh, n);
+			if (job.running) notifications.cancel(job.id, ["ready"]);
+			else {
+				job.terminalObserved = true;
+				notifications.cancel(job.id, ["finished"]);
+			}
+			const source = n === 0 ? job.output : fresh.text;
+			const body = boundedToolTail(source, n === 0 ? DEFAULT_MAX_LINES : n);
 			const dur = fmtDuration((job.endedAt ?? Date.now()) - job.startedAt);
 			const head = `${job.id} — ${statusOf(job)}, ${job.running ? "running for" : "ran"} ${dur}${
 				job.truncated ? " (buffer truncated, oldest output dropped)" : ""
-			}${n === 0 ? "" : fresh ? ", new output since last check:" : ""}`;
-			return textResult(`${head}\n${body.trim() || (n === 0 ? "(no output)" : "(no new output since last check)")}`);
+			}${n === 0 ? "" : fresh.text ? ", new output since last check:" : ""}`;
+			const rollover = fresh.missed ? "\n[Some unseen output rolled out of memory.]" : "";
+			return textResult(
+				`${head}\n${body.trim() || (n === 0 ? "(no output)" : "(no new output since last check)")}${rollover}\nFull log: ${job.log.path}`,
+			);
 		},
 	});
 }
