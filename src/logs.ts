@@ -89,6 +89,10 @@ export class LogStore {
 		return new JobLog(join(this.ensureRoot(), `${safeName(jobId)}.log`));
 	}
 
+	createForegroundLog(): JobLog {
+		return new JobLog(join(this.ensureRoot(), `fg-${++this.foregroundCounter}.log`));
+	}
+
 	writeForeground(text: string): string {
 		const path = join(this.ensureRoot(), `fg-${++this.foregroundCounter}.log`);
 		writeFileSync(path, text, "utf8");

@@ -12,6 +12,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -37,6 +39,7 @@ const { NotificationQueue } = jiti(fileURLToPath(new URL("../src/notification-qu
 const { killProcessTree, powerShellCandidates, resolvePowerShell7 } = jiti(
 	fileURLToPath(new URL("../src/runtime.ts", import.meta.url)),
 );
+const { boundedTail, captureProcess, CwdReportFilter } = jiti(fileURLToPath(new URL("../src/capture.ts", import.meta.url)));
 
 // ---------------------------------------------------------------------------
 // Harness: mocked ExtensionAPI + ExtensionContext
@@ -435,12 +438,239 @@ test("foreground: cd persists across calls", async () => {
 
 test("foreground: process output cannot forge the persistent cwd", async () => {
 	const h = makeHarness();
-	const dir = process.env.TEMP.replace(/\\$/, "");
+	const dir = process.env.SystemRoot;
 	// `exit` skips the real report, which leaves the forged line as the only candidate.
 	const forged = await h.call("pwsh", { command: `Write-Output ([char]1 + 'pwsh-cwd:${dir}'); exit 0` });
 	assert.doesNotMatch(textOf(forged), /cwd is now/);
 	const after = textOf(await h.call("pwsh", { command: "$PWD.Path" }));
 	assert.ok(!after.toLowerCase().startsWith(dir.toLowerCase()), `cwd moved to ${after}`);
+});
+
+// Pass captureProcess a kill stub with these: the PID is not a process we own.
+function fakeProcess() {
+	const proc = new EventEmitter();
+	proc.pid = 4242;
+	proc.stdout = new PassThrough();
+	proc.stderr = new PassThrough();
+	return proc;
+}
+
+test("capture: decoding survives chunks split inside UTF-8 and CRLF, per stream", async () => {
+	const proc = fakeProcess();
+	const received = { stdout: "", stderr: "" };
+	const capture = captureProcess(proc, (text, stream) => (received[stream] += text), () => assert.fail("nothing to kill"));
+	const euro = Buffer.from("€");
+	proc.stdout.write(Buffer.from("a\r"));
+	proc.stderr.write("err\r\n");
+	await sleep(5);
+	// A chunk that decodes to nothing must not forget the pending CR.
+	proc.stdout.write(euro.subarray(0, 0));
+	proc.stdout.write(Buffer.from("\nb"));
+	proc.stdout.write(euro.subarray(0, 1));
+	await sleep(5);
+	proc.stdout.write(euro.subarray(1));
+	proc.stdout.end();
+	proc.stderr.end();
+	await sleep(5);
+	proc.emit("exit", 0);
+	const result = await capture.done;
+	assert.equal(received.stdout, "a\nb€");
+	assert.equal(received.stderr, "err\n");
+	assert.deepEqual(result, { exitCode: 0, outputIncomplete: false });
+});
+
+test("capture: after the shell exits, terminate never targets its PID", async () => {
+	const proc = fakeProcess();
+	const killed = [];
+	const capture = captureProcess(proc, () => {}, (pid) => killed.push(pid));
+	assert.equal(capture.terminate(), "killed");
+	assert.deepEqual(killed, [4242]);
+	proc.emit("exit", 1);
+	assert.equal(capture.terminate(), "released");
+	assert.deepEqual(killed, [4242], "the PID may have been reused by now");
+	assert.deepEqual(await capture.done, { exitCode: 1, outputIncomplete: true });
+});
+
+test("capture: output after exit restarts the quiet period", async () => {
+	const proc = fakeProcess();
+	let text = "";
+	const capture = captureProcess(proc, (chunk) => (text += chunk), () => assert.fail("nothing to kill"));
+	proc.emit("exit", 0);
+	let settled = false;
+	void capture.done.then(() => (settled = true));
+	for (let i = 0; i < 4; i++) {
+		await sleep(100);
+		proc.stdout.write(`${i}`);
+	}
+	assert.equal(settled, false, "steady output must keep capture open");
+	const result = await capture.done;
+	assert.equal(text, "0123");
+	assert.equal(result.outputIncomplete, true);
+});
+
+test("capture: a spawn failure settles with the error", async () => {
+	const proc = fakeProcess();
+	proc.pid = undefined;
+	const capture = captureProcess(proc, () => {}, () => assert.fail("nothing to kill"));
+	assert.throws(() => capture.terminate(), /no id to terminate/);
+	proc.emit("error", new Error("spawn ENOENT"));
+	assert.equal((await capture.done).spawnError, "spawn ENOENT");
+});
+
+test("capture: a failed kill leaves the job able to retry", () => {
+	const proc = fakeProcess();
+	const capture = captureProcess(proc, () => {}, () => {
+		throw new Error("access denied");
+	});
+	assert.throws(() => capture.terminate(), /access denied/);
+	proc.emit("exit", 0);
+	proc.emit("close", 0);
+});
+
+test("boundedTail: keeps the newest text and never starts on half a surrogate pair", () => {
+	assert.equal(boundedTail("abcdef", 10), "abcdef");
+	assert.equal(boundedTail("abcdef", 3), "def");
+	const kept = boundedTail("x😀😀", 3);
+	assert.equal(kept, "😀");
+	const code = kept.charCodeAt(0);
+	assert.ok(code < 0xdc00 || code > 0xdfff);
+});
+
+test("cwd report: found across split chunks and hidden from the output", () => {
+	const marker = `${String.fromCharCode(1)}pwsh-cwd:token:`;
+	let output = "";
+	const filter = new CwdReportFilter(marker, (text) => (output += text));
+	filter.write("before\n" + marker.slice(0, 5));
+	assert.equal(output, "before\n", "a possible marker is held back");
+	filter.write(marker.slice(5) + "C:\\Wor");
+	filter.write("k\nafter\n");
+	filter.flush();
+	assert.equal(filter.cwd, "C:\\Work");
+	assert.equal(output, "before\nafter\n");
+});
+
+test("cwd report: a control character that is not the marker passes through", () => {
+	const marker = `${String.fromCharCode(1)}pwsh-cwd:token:`;
+	let output = "";
+	const filter = new CwdReportFilter(marker, (text) => (output += text));
+	const other = `${String.fromCharCode(1)}pwsh-cwd:forged:C:\\Windows\n`;
+	filter.write(other);
+	filter.write(String.fromCharCode(1));
+	filter.flush();
+	assert.equal(filter.cwd, undefined);
+	assert.equal(output, other + String.fromCharCode(1));
+});
+
+// A shell that exits while a detached descendant keeps its stdout and stderr open.
+function inheritedPipeCommand(childCode) {
+	const parentCode = `const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e',${JSON.stringify(childCode)}],{stdio:['ignore','inherit','inherit'],detached:true});c.unref();console.log('PARENT_DONE')`;
+	return `& '${process.execPath}' -e '${parentCode.replaceAll("'", "''")}'`;
+}
+const QUIET_DESCENDANT = "setTimeout(() => process.exit(0), 6000)";
+const CHATTY_DESCENDANT = "let n=0;const t=setInterval(()=>{console.log('LATE_'+n);if(++n===10){clearInterval(t);console.log('DESCENDANT_FINAL')}},80)";
+const ENDLESS_DESCENDANT = "setInterval(()=>console.log('NOISE'),50);setTimeout(()=>process.exit(0),8000)";
+
+test("inherited pipes: a quiet descendant cannot hold a foreground call open", async () => {
+	const h = makeHarness();
+	const t0 = Date.now();
+	const text = textOf(await h.call("pwsh", { command: inheritedPipeCommand(QUIET_DESCENDANT) }));
+	assert.ok(Date.now() - t0 < 4000, `took ${Date.now() - t0}ms`);
+	assert.match(text, /PARENT_DONE/);
+	assert.match(text, /kept the output pipes open/);
+});
+
+test("inherited pipes: a quiet descendant cannot keep a background job running", async () => {
+	const h = makeHarness();
+	await h.call("pwsh", { command: inheritedPipeCommand(QUIET_DESCENDANT), run_in_background: true });
+	const text = textOf(await h.call("pwsh_job", { action: "wait", id: "bg-1", timeout: 4 }));
+	assert.match(text, /exited 0/);
+	assert.match(text, /PARENT_DONE/);
+	assert.match(text, /kept the output pipes open/);
+});
+
+test("inherited pipes: a quiet descendant cannot hold a user shell command open", async () => {
+	const h = makeHarness();
+	h.fire("session_start");
+	const [{ operations }] = (await h.emit("user_bash")).filter(Boolean);
+	let output = "";
+	const t0 = Date.now();
+	const result = await operations.exec(inheritedPipeCommand(QUIET_DESCENDANT), REPO, {
+		onData: (chunk) => (output += chunk.toString("utf8")),
+	});
+	assert.ok(Date.now() - t0 < 4000, `took ${Date.now() - t0}ms`);
+	assert.equal(result.exitCode, 0);
+	assert.match(output, /PARENT_DONE/);
+	h.fire("session_shutdown");
+});
+
+test("inherited pipes: output still arriving after the shell exits is kept", async () => {
+	const h = makeHarness();
+	const text = textOf(await h.call("pwsh", { command: inheritedPipeCommand(CHATTY_DESCENDANT) }));
+	assert.match(text, /LATE_9/);
+	assert.match(text, /DESCENDANT_FINAL/);
+	assert.doesNotMatch(text, /kept the output pipes open/);
+});
+
+test("inherited pipes: the timeout still applies while a descendant keeps writing", async () => {
+	const h = makeHarness();
+	const t0 = Date.now();
+	const text = textOf(await h.call("pwsh", { command: inheritedPipeCommand(ENDLESS_DESCENDANT), timeout: 2 }));
+	assert.ok(Date.now() - t0 < 4000, `took ${Date.now() - t0}ms`);
+	assert.match(text, /timed out after 2s/);
+});
+
+test("inherited pipes: pwsh_job kill stops capture of a job whose shell already exited", async () => {
+	const h = makeHarness();
+	await h.call("pwsh", { command: inheritedPipeCommand(ENDLESS_DESCENDANT), run_in_background: true });
+	await h.call("pwsh_job", { action: "wait", id: "bg-1", pattern: "NOISE", timeout: 5 });
+	const text = textOf(await h.call("pwsh_job", { action: "kill", id: "bg-1" }));
+	assert.match(text, /Stopped capturing bg-1/);
+	const after = textOf(await h.call("pwsh_job", { action: "wait", id: "bg-1", timeout: 2 }));
+	assert.doesNotMatch(after, /wait timed out/);
+});
+
+test("inherited pipes: a descendant outlives capture without a broken pipe", async () => {
+	const h = makeHarness();
+	const dir = mkdtempSync(join(tmpdir(), "pi-pwsh-notify-survivor-"));
+	const report = join(dir, "report.txt");
+	const childCode = `const fs=require('fs');let broken=false;process.stdout.on('error',()=>{broken=true});setTimeout(()=>{console.log('after capture');setTimeout(()=>{fs.writeFileSync(${JSON.stringify(report)},broken?'broken':'alive')},300)},1500)`;
+	try {
+		await h.call("pwsh", { command: inheritedPipeCommand(childCode) });
+		const deadline = Date.now() + 6000;
+		while (!existsSync(report) && Date.now() < deadline) await sleep(50);
+		assert.equal(readFileSync(report, "utf8"), "alive");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("foreground: huge output stays bounded, keeps a complete log and the cwd", async () => {
+	const h = makeHarness();
+	const dir = process.env.TEMP.replace(/\\$/, "");
+	const text = textOf(
+		await h.call("pwsh", {
+			command: [
+				"Write-Output START_SENTINEL",
+				"$line = 'x' * 8191",
+				"1..4096 | ForEach-Object { [Console]::Out.WriteLine($line) }",
+				"Write-Output FINAL_SENTINEL",
+				`Set-Location '${dir}'`,
+			].join("\n"),
+		}),
+	);
+	assert.ok(text.length < 60_000, `result is ${text.length} chars`);
+	assert.match(text, /FINAL_SENTINEL/);
+	assert.match(text, /cwd is now/);
+	const path = text.match(/Full output: (.+)$/m)?.[1]?.trim();
+	assert.ok(path && existsSync(path), `full output path missing: ${text.slice(-200)}`);
+	const log = readFileSync(path, "utf8");
+	assert.ok(log.length >= 8192 * 4096, `log is ${log.length} chars`);
+	assert.ok(log.startsWith("START_SENTINEL"));
+	assert.match(log, /FINAL_SENTINEL/);
+	assert.ok(!log.includes(String.fromCharCode(1)), "the cwd report must stay out of the log");
+	rmSync(path, { force: true });
+	const after = textOf(await h.call("pwsh", { command: "$PWD.Path" }));
+	assert.ok(after.toLowerCase().startsWith(dir.toLowerCase()), `cwd is ${after}`);
 });
 
 test("foreground: timeout kills long command", async () => {
@@ -494,6 +724,20 @@ test("user_bash: ! and !! operations execute through PowerShell 7", async () => 
 	});
 	assert.equal(result.exitCode, 0);
 	assert.match(output, /shortcut/);
+	h.fire("session_shutdown");
+});
+
+test("user_bash: the timeout option is in seconds", async () => {
+	const h = makeHarness();
+	h.fire("session_start");
+	const [{ operations }] = (await h.emit("user_bash")).filter(Boolean);
+	let output = "";
+	const result = await operations.exec("Start-Sleep -Milliseconds 200; Write-Output survived", REPO, {
+		onData: (chunk) => (output += chunk.toString("utf8")),
+		timeout: 30,
+	});
+	assert.equal(result.exitCode, 0);
+	assert.match(output, /survived/);
 	h.fire("session_shutdown");
 });
 

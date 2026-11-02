@@ -18,7 +18,6 @@ import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -30,11 +29,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { boundedTail, captureProcess, CwdReportFilter, OUTPUT_INCOMPLETE_NOTE, type ProcessCapture } from "./capture.js";
 import { JobLog, LogStore } from "./logs.js";
 import { NotificationQueue, type NotificationKind } from "./notification-queue.js";
 import {
 	buildPowerShellScript,
-	killProcessTree,
 	resolvePowerShell7,
 	spawnPowerShell,
 	type PowerShellRuntime,
@@ -43,6 +42,7 @@ import { JobList, type JobListUICtx } from "./ui/job-list.js";
 
 const FG_DEFAULT_TIMEOUT_SEC = 120;
 const FG_LIVE_PREVIEW_CHARS = 4_000;
+const FG_MAX_BUFFER_CHARS = 400_000;
 const BG_MAX_BUFFER_CHARS = 400_000;
 const WAIT_DEFAULT_TIMEOUT_SEC = 120;
 const WAIT_TAIL_LINES = 100;
@@ -68,20 +68,19 @@ export interface BgJob {
 	command: string;
 	cwd: string;
 	proc: ChildProcess;
+	capture: ProcessCapture;
 	output: string;
 	/** Absolute offset of output[0] after bounded-buffer rollover. */
 	baseOffset: number;
 	/** Absolute offset already returned by pwsh_job output/wait. */
 	cursor: number;
-	/** A chunk may end between CR and LF; skip that LF on the next chunk. */
-	pendingCarriageReturn: boolean;
 	truncated: boolean;
+	/** Capture stopped while a descendant still held the pipes. */
+	outputIncomplete: boolean;
 	startedAt: number;
 	endedAt?: number;
 	exitCode: number | null;
 	running: boolean;
-	/** The process exited and its complete log is being flushed. */
-	settling: boolean;
 	killedByTool: boolean;
 	timedOut: boolean;
 	readyNotified: boolean;
@@ -140,8 +139,11 @@ function textResult(text: string) {
 	return { content: [{ type: "text" as const, text }], details: undefined };
 }
 
-function logFooter(job: BgJob): string {
-	return `Full log: ${job.log.path}${job.log.error ? `\nLog error: ${job.log.error}` : ""}`;
+function jobFooter(job: BgJob): string {
+	const lines = [`Full log: ${job.log.path}`];
+	if (job.log.error) lines.push(`Log error: ${job.log.error}`);
+	if (job.outputIncomplete) lines.push(`[${OUTPUT_INCOMPLETE_NOTE}]`);
+	return lines.join("\n");
 }
 
 /** Atomically read-and-advance a job's absolute output cursor. */
@@ -195,9 +197,8 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 	// list, Enter opens a job's live output overlay, x twice kills it. (↓/← are
 	// left to pi-subagents' fleet view so both lists can coexist.)
 	const jobList = new JobList(jobs, (job) => {
-		if (!job.proc.pid) return;
 		try {
-			killProcessTree(job.proc.pid);
+			job.capture.terminate();
 			job.killedByTool = true;
 		} catch (error) {
 			uiCtx?.ui.notify(`Failed to kill ${job.id}: ${String(error)}`, "error");
@@ -245,50 +246,32 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 
 	function createUserPowerShellOperations(detected: PowerShellRuntime): BashOperations {
 		return {
-			exec(command, cwd, options) {
+			async exec(command, cwd, options) {
 				if (currentCwd && !existsSync(currentCwd)) currentCwd = undefined;
 				const proc = spawnPowerShell(detected.executable, buildPowerShellScript(command), {
 					cwd: currentCwd ?? cwd,
 					env: { ...process.env, ...SPAWN_ENV, ...options.env },
 				});
-				return new Promise<{ exitCode: number | null }>((resolve, reject) => {
-					let settled = false;
-					let timer: NodeJS.Timeout | undefined;
-					let cleanupError: unknown;
-					const stop = () => {
-						if (!proc.pid) return;
-						try {
-							killProcessTree(proc.pid);
-						} catch (error) {
-							cleanupError = error;
-						}
-					};
-					const onAbort = () => stop();
-					if (options.timeout && options.timeout > 0) {
-						timer = setTimeout(stop, options.timeout);
-						timer.unref?.();
+				const capture = captureProcess(proc, (text) => options.onData(Buffer.from(text, "utf8")));
+				let cleanupError: unknown;
+				const stop = () => {
+					try {
+						capture.terminate();
+					} catch (error) {
+						cleanupError = error;
+						capture.release();
 					}
-					options.signal?.addEventListener("abort", onAbort, { once: true });
-					proc.stdout?.on("data", options.onData);
-					proc.stderr?.on("data", options.onData);
-					const cleanup = () => {
-						if (timer) clearTimeout(timer);
-						options.signal?.removeEventListener("abort", onAbort);
-					};
-					proc.on("error", (error) => {
-						if (settled) return;
-						settled = true;
-						cleanup();
-						reject(error);
-					});
-					proc.on("close", (exitCode) => {
-						if (settled) return;
-						settled = true;
-						cleanup();
-						if (cleanupError) reject(cleanupError);
-						else resolve({ exitCode });
-					});
-				});
+				};
+				const timer = options.timeout && options.timeout > 0 ? setTimeout(stop, options.timeout * 1000) : undefined;
+				timer?.unref?.();
+				options.signal?.addEventListener("abort", stop, { once: true });
+				const result = await capture.done;
+				if (timer) clearTimeout(timer);
+				options.signal?.removeEventListener("abort", stop);
+				if (result.spawnError) throw new Error(result.spawnError);
+				if (cleanupError) throw cleanupError;
+				if (result.outputIncomplete) options.onData(Buffer.from(`\n[${OUTPUT_INCOMPLETE_NOTE}]\n`, "utf8"));
+				return { exitCode: result.exitCode };
 			},
 		};
 	}
@@ -442,9 +425,9 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 	// kill the process trees explicitly.
 	const reap = () => {
 		for (const job of jobs.values()) {
-			if (job.running && job.proc.pid) {
+			if (job.running) {
 				try {
-					killProcessTree(job.proc.pid);
+					job.capture.terminate();
 				} catch {}
 			}
 		}
@@ -486,17 +469,11 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 			runningJobs.map(
 				(job) =>
 					new Promise<void>((resolve) => {
-						let done = false;
-						const finish = () => {
-							if (done) return;
-							done = true;
+						const timer = setTimeout(resolve, 2_000);
+						void job.capture.done.then(() => {
 							clearTimeout(timer);
-							job.proc.off("close", finish);
 							resolve();
-						};
-						const timer = setTimeout(finish, 2_000);
-						job.proc.once("close", finish);
-						if (!job.running || job.settling) finish();
+						});
 					}),
 			),
 		);
@@ -575,21 +552,22 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 					cwd,
 					env: buildToolEnv(ctx),
 				});
+				const capture = captureProcess(proc, (text) => appendText(text));
 				const job: BgJob = {
 					id,
 					name: params.name,
 					command: params.command,
 					cwd,
 					proc,
+					capture,
 					output: "",
 					baseOffset: 0,
 					cursor: 0,
-					pendingCarriageReturn: false,
 					truncated: false,
+					outputIncomplete: false,
 					startedAt: Date.now(),
 					exitCode: null,
 					running: true,
-					settling: false,
 					killedByTool: false,
 					timedOut: false,
 					readyNotified: false,
@@ -599,21 +577,13 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 					terminalObserved: false,
 					mutex: Promise.resolve(),
 				};
-				const appendText = (decoded: string) => {
-					let text = decoded;
-					if (job.pendingCarriageReturn) {
-						if (text.startsWith("\n")) text = text.slice(1);
-						job.pendingCarriageReturn = false;
-					}
-					job.pendingCarriageReturn = text.endsWith("\r");
-					text = text.replace(/\r\n?/g, "\n");
-					if (!text) return;
+				const appendText = (text: string) => {
 					job.log.write(text);
 					job.output += text;
 					if (job.output.length > BG_MAX_BUFFER_CHARS) {
-						const dropped = job.output.length - BG_MAX_BUFFER_CHARS;
-						job.output = job.output.slice(dropped);
-						job.baseOffset += dropped;
+						const kept = boundedTail(job.output, BG_MAX_BUFFER_CHARS);
+						job.baseOffset += job.output.length - kept.length;
+						job.output = kept;
 						job.truncated = true;
 					}
 					if (readyRegex && !job.readyNotified) {
@@ -625,46 +595,30 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 					}
 					for (const watcher of [...job.watchers]) watcher();
 				};
-				const stdoutDecoder = new StringDecoder("utf8");
-				const stderrDecoder = new StringDecoder("utf8");
-				proc.stdout?.on("data", (chunk: Buffer) => appendText(stdoutDecoder.write(chunk)));
-				proc.stderr?.on("data", (chunk: Buffer) => appendText(stderrDecoder.write(chunk)));
-				proc.stdout?.on("end", () => appendText(stdoutDecoder.end()));
-				proc.stderr?.on("end", () => appendText(stderrDecoder.end()));
 				if (params.timeout && params.timeout > 0) {
 					job.timer = setTimeout(() => {
-						if (job.running && proc.pid) {
-							job.timedOut = true;
-							try {
-								killProcessTree(proc.pid);
-							} catch (error) {
-								appendText(`\n[kill error] ${String(error)}\n`);
-							}
+						if (!job.running) return;
+						job.timedOut = true;
+						try {
+							capture.terminate();
+						} catch (error) {
+							appendText(`\n[kill error] ${String(error)}\n`);
 						}
 					}, params.timeout * 1000);
 					job.timer.unref?.();
 				}
-				const onExit = async (annotate?: () => void) => {
-					if (!job.running || job.settling) return;
-					job.settling = true;
+				void capture.done.then(async (result) => {
 					job.endedAt = Date.now();
-					annotate?.();
+					job.exitCode = result.exitCode;
+					job.outputIncomplete = result.outputIncomplete;
+					if (result.spawnError) appendText(`\n[spawn error] ${result.spawnError}\n`);
 					if (job.timer) clearTimeout(job.timer);
 					await job.log.close();
 					job.running = false;
-					job.settling = false;
 					const observed = job.waiters > 0 || job.terminalObserved;
 					for (const watcher of [...job.watchers]) watcher();
 					if (!shutdown && !job.killedByTool && !observed) notifyFinished(job);
 					updateRunningStatus();
-				};
-				proc.on("error", (err) => {
-					void onExit(() => appendText(`\n[spawn error] ${err.message}\n`));
-				});
-				proc.on("close", (code) => {
-					void onExit(() => {
-						job.exitCode = code;
-					});
 				});
 				jobs.set(id, job);
 				updateRunningStatus();
@@ -679,103 +633,96 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 			// Resolve cwd only after this call reaches the queue. That guarantees a
 			// preceding concurrent `cd` is visible to the next command.
 			const timeoutSec = params.timeout ?? FG_DEFAULT_TIMEOUT_SEC;
-			const exec = () => {
-				if (signal?.aborted) return Promise.reject(new Error("command aborted"));
+			const exec = async () => {
+				if (signal?.aborted) throw new Error("command aborted");
 				if (currentCwd && !existsSync(currentCwd)) currentCwd = undefined;
 				const cwd = currentCwd ?? ctx.cwd;
 				const cwdMarker = `${CWD_MARKER_PREFIX}${randomUUID()}:`;
-				return new Promise<ReturnType<typeof textResult>>((resolve, reject) => {
-					const proc = spawnPowerShell(
-						detected.executable,
-						buildPowerShellScript(params.command, cwdMarker),
-						{ cwd, env: buildToolEnv(ctx) },
-					);
-					let out = "";
-					let pendingCarriageReturn = false;
-					let timedOut = false;
-					let aborted = false;
-					let killError: string | undefined;
-					const stop = () => {
-						if (!proc.pid) return;
-						try {
-							killProcessTree(proc.pid);
-						} catch (error) {
-							killError = String(error);
+				const proc = spawnPowerShell(
+					detected.executable,
+					buildPowerShellScript(params.command, cwdMarker),
+					{ cwd, env: buildToolEnv(ctx) },
+				);
+				// Memory holds a bounded tail. Past that, the complete output goes to a log.
+				let retained = "";
+				let totalBytes = 0;
+				let spill: JobLog | undefined;
+				const emit = (text: string) => {
+					if (!text) return;
+					totalBytes += Buffer.byteLength(text);
+					spill?.write(text);
+					retained += text;
+					if (retained.length > FG_MAX_BUFFER_CHARS) {
+						if (!spill) {
+							spill = logs.createForegroundLog();
+							spill.write(retained);
 						}
-					};
-					const timer =
-						timeoutSec > 0
-							? setTimeout(() => {
-									timedOut = true;
-									stop();
-								}, timeoutSec * 1000)
-							: undefined;
-					timer?.unref?.();
-					const onAbort = () => {
-						aborted = true;
-						stop();
-					};
-					signal?.addEventListener("abort", onAbort, { once: true });
-					const appendText = (decoded: string) => {
-						let text = decoded;
-						if (pendingCarriageReturn) {
-							if (text.startsWith("\n")) text = text.slice(1);
-							pendingCarriageReturn = false;
-						}
-						pendingCarriageReturn = text.endsWith("\r");
-						text = text.replace(/\r\n?/g, "\n");
-						if (!text) return;
-						out += text;
-						onUpdate?.(textResult(tailChars(out, FG_LIVE_PREVIEW_CHARS)));
-					};
-					const stdoutDecoder = new StringDecoder("utf8");
-					const stderrDecoder = new StringDecoder("utf8");
-					proc.stdout?.on("data", (chunk: Buffer) => appendText(stdoutDecoder.write(chunk)));
-					proc.stderr?.on("data", (chunk: Buffer) => appendText(stderrDecoder.write(chunk)));
-					proc.stdout?.on("end", () => appendText(stdoutDecoder.end()));
-					proc.stderr?.on("end", () => appendText(stderrDecoder.end()));
-					const cleanup = () => {
-						if (timer) clearTimeout(timer);
-						signal?.removeEventListener("abort", onAbort);
-					};
-					proc.on("error", (err) => {
-						cleanup();
-						reject(err);
-					});
-					proc.on("close", (code) => {
-						cleanup();
-						const notes: string[] = [];
-						let text = out;
-						const markerIndex = text.lastIndexOf(cwdMarker);
-						if (markerIndex >= 0) {
-							const lineEnd = text.indexOf("\n", markerIndex);
-							const dir = text
-								.slice(markerIndex + cwdMarker.length, lineEnd === -1 ? undefined : lineEnd)
-								.trim();
-							text = text.slice(0, markerIndex) + (lineEnd === -1 ? "" : text.slice(lineEnd + 1));
-							if (dir && !samePath(dir, cwd)) notes.push(`cwd is now ${dir}`);
-							if (dir) currentCwd = resolvePath(dir);
-						}
-						text = text.trim();
-						const truncation = truncateTail(text, {
-							maxBytes: DEFAULT_MAX_BYTES,
-							maxLines: DEFAULT_MAX_LINES,
-						});
-						if (truncation.truncated) {
-							const fullOutputPath = logs.writeForeground(text);
-							text = `[output truncated: showing ${truncation.outputLines} of ${truncation.totalLines} lines, ${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}]\n${truncation.content}\n\nFull output: ${fullOutputPath}`;
-						}
-						if (timedOut)
-							notes.push(
-								`command timed out after ${timeoutSec}s and was killed. If this is a dev server or watcher, rerun with run_in_background: true`,
-							);
-						else if (aborted) notes.push("command aborted");
-						else if (code !== 0) notes.push(`exit code: ${code}`);
-						if (killError) notes.push(`process-tree cleanup error: ${killError}`);
-						if (notes.length > 0) text = text ? `${text}\n\n${notes.join("; ")}` : notes.join("; ");
-						resolve(textResult(text || "(no output)"));
-					});
+						retained = boundedTail(retained, FG_MAX_BUFFER_CHARS);
+					}
+					onUpdate?.(textResult(tailChars(retained, FG_LIVE_PREVIEW_CHARS)));
+				};
+				const cwdReport = new CwdReportFilter(cwdMarker, emit);
+				const capture = captureProcess(proc, (text, stream) => {
+					if (stream === "stdout") cwdReport.write(text);
+					else emit(text);
 				});
+				let timedOut = false;
+				let aborted = false;
+				let released = false;
+				let killError: string | undefined;
+				const stop = () => {
+					try {
+						released = capture.terminate() === "released";
+					} catch (error) {
+						killError = String(error);
+						capture.release();
+					}
+				};
+				const timer =
+					timeoutSec > 0
+						? setTimeout(() => {
+								timedOut = true;
+								stop();
+							}, timeoutSec * 1000)
+						: undefined;
+				timer?.unref?.();
+				const onAbort = () => {
+					aborted = true;
+					stop();
+				};
+				signal?.addEventListener("abort", onAbort, { once: true });
+				const result = await capture.done;
+				if (timer) clearTimeout(timer);
+				signal?.removeEventListener("abort", onAbort);
+				if (result.spawnError) throw new Error(result.spawnError);
+				cwdReport.flush();
+				await spill?.close();
+				const notes: string[] = [];
+				const dir = cwdReport.cwd;
+				if (dir && !samePath(dir, cwd)) notes.push(`cwd is now ${dir}`);
+				if (dir) currentCwd = resolvePath(dir);
+				let text = retained.trim();
+				const truncation = truncateTail(text, {
+					maxBytes: DEFAULT_MAX_BYTES,
+					maxLines: DEFAULT_MAX_LINES,
+				});
+				if (truncation.truncated) {
+					const shown = spill
+						? `the last ${truncation.outputLines} lines, ${formatSize(truncation.outputBytes)} of ${formatSize(totalBytes)}`
+						: `${truncation.outputLines} of ${truncation.totalLines} lines, ${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}`;
+					const fullOutput = spill ? (spill.error ? `unavailable (${spill.error})` : spill.path) : logs.writeForeground(text);
+					text = `[output truncated: showing ${shown}]\n${truncation.content}\n\nFull output: ${fullOutput}`;
+				}
+				if (timedOut)
+					notes.push(
+						`command timed out after ${timeoutSec}s${released ? "" : " and was killed"}. If this is a dev server or watcher, rerun with run_in_background: true`,
+					);
+				else if (aborted) notes.push("command aborted");
+				else if (result.exitCode !== 0) notes.push(`exit code: ${result.exitCode}`);
+				if (result.outputIncomplete) notes.push(OUTPUT_INCOMPLETE_NOTE);
+				if (killError) notes.push(`process-tree cleanup error: ${killError}`);
+				if (notes.length > 0) text = text ? `${text}\n\n${notes.join("; ")}` : notes.join("; ");
+				return textResult(text || "(no output)");
 			};
 			return await new Promise<ReturnType<typeof textResult>>((resolve, reject) => {
 				const queued = foregroundChain.then(exec);
@@ -843,11 +790,14 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 			}
 			if (params.action === "kill") {
 				if (!job.running) return textResult(`${job.id} already finished (${statusOf(job)}).`);
-				if (!job.proc.pid) throw new Error(`${job.id} has no process id to terminate.`);
-				killProcessTree(job.proc.pid);
+				const outcome = job.capture.terminate();
 				job.killedByTool = true;
 				notifications.cancel(job.id);
-				return textResult(`Killed ${job.id} (PID ${job.proc.pid}). ${logFooter(job)}`);
+				const stopped =
+					outcome === "killed"
+						? `Killed ${job.id} (PID ${job.proc.pid}).`
+						: `Stopped capturing ${job.id}: its shell had already exited, and any process it left behind keeps running.`;
+				return textResult(`${stopped} ${jobFooter(job)}`);
 			}
 			if (params.action === "wait") {
 				let regex: RegExp | undefined;
@@ -913,7 +863,7 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 				const body = boundedToolTail(fresh.text, WAIT_TAIL_LINES).trim();
 				const rollover = fresh.missed ? "\n[Some unseen output rolled out of memory; use the full log.]" : "";
 				return textResult(
-					`${head}\n--- output since last check ---\n${body || "(no output)"}${rollover}\n${logFooter(job)}`,
+					`${head}\n--- output since last check ---\n${body || "(no output)"}${rollover}\n${jobFooter(job)}`,
 				);
 			}
 			// action === "output": incremental since the previous check
@@ -932,7 +882,7 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 			}${n === 0 ? "" : fresh.text ? ", new output since last check:" : ""}`;
 			const rollover = fresh.missed ? "\n[Some unseen output rolled out of memory.]" : "";
 			return textResult(
-				`${head}\n${body.trim() || (n === 0 ? "(no output)" : "(no new output since last check)")}${rollover}\n${logFooter(job)}`,
+				`${head}\n${body.trim() || (n === 0 ? "(no output)" : "(no new output since last check)")}${rollover}\n${jobFooter(job)}`,
 			);
 		},
 	});
