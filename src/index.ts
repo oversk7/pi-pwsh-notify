@@ -29,7 +29,7 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "@sinclair/typebox";
+import { Type } from "typebox";
 import { JobLog, LogStore } from "./logs.js";
 import { NotificationQueue, type NotificationKind } from "./notification-queue.js";
 import {
@@ -326,7 +326,7 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 	// during tool execution; the job list registers its widget + key handler here.
 	pi.on("tool_execution_start", (_event, ctx) => {
 		uiCtx = ctx;
-		jobList.setUICtx(ctx.ui as unknown as JobListUICtx);
+		if (ctx.mode === "tui") jobList.setUICtx(ctx.ui as unknown as JobListUICtx);
 	});
 
 	// ------------------------------------------------------------------
@@ -459,8 +459,15 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 		reap();
 		setTimeout(() => process.exit(0), 500).unref?.();
 	};
-	process.on("exit", reap);
-	for (const sig of SIGNALS) process.on(sig, onSignal);
+	// Pi can run this factory in invocations that never start a session, so the
+	// process hooks wait for a session instead of being installed at load.
+	let processHooksInstalled = false;
+	pi.on("session_start", () => {
+		if (processHooksInstalled) return;
+		processHooksInstalled = true;
+		process.on("exit", reap);
+		for (const sig of SIGNALS) process.on(sig, onSignal);
+	});
 	// Session teardown (quit, reload, /new, /resume, /fork): kill the jobs —
 	// they belong to this session and a fresh extension instance cannot take
 	// them over — and unregister everything registered above so repeated
@@ -470,6 +477,7 @@ export default function pwshNotifyExtension(pi: ExtensionAPI) {
 		reap();
 		process.off("exit", reap);
 		for (const sig of SIGNALS) process.off(sig, onSignal);
+		processHooksInstalled = false;
 		jobList.dispose();
 		notifications.dispose();
 		uiCtx = undefined;

@@ -92,7 +92,7 @@ function makeHarness(options = {}) {
 	const ctx = {
 		cwd: options.cwd ?? REPO,
 		hasUI: true,
-		mode: "tui",
+		mode: options.mode ?? "tui",
 		ui,
 		sessionManager: {
 			getSessionId: () => "test-session",
@@ -774,6 +774,29 @@ test("shutdown: no late notification, process listeners removed", async () => {
 	await sleep(900);
 	assert.equal(process.listenerCount("exit"), before, "reap unregistered at shutdown");
 	assert.ok(!hasNotify(h, "background-job-finished"), "no notification after shutdown");
+});
+
+test("lifecycle: process hooks wait for a session and stay idempotent", async () => {
+	const hooks = ["exit", "SIGHUP", "SIGBREAK", "SIGTERM"];
+	const counts = () => hooks.map((hook) => process.listenerCount(hook));
+	const initial = counts();
+	const h = makeHarness();
+	assert.deepEqual(counts(), initial, "loading the factory must not install process hooks");
+	h.fire("session_start");
+	h.fire("session_start");
+	assert.deepEqual(counts(), initial.map((n) => n + 1), "repeated starts must not stack hooks");
+	await h.emit("session_shutdown");
+	await h.emit("session_shutdown");
+	assert.deepEqual(counts(), initial);
+});
+
+test("lifecycle: the job list takes terminal input only in the TUI", () => {
+	for (const mode of ["tui", "rpc", "json", "print"]) {
+		const h = makeHarness({ mode });
+		h.fire("tool_execution_start");
+		assert.equal(Boolean(h.inputHandler), mode === "tui", mode);
+		h.fire("session_shutdown");
+	}
 });
 
 test("reload cycle: fresh instance works after shutdown of old one", async () => {
