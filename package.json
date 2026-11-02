@@ -1,6 +1,6 @@
 {
   "name": "pi-pwsh-notify",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Foreground-first PowerShell 7 for pi on Windows with session-scoped background jobs, regex ready/wait, retryable steer notifications, complete logs, and persistent cd",
   "type": "module",
   "license": "MIT",
