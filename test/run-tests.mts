@@ -701,6 +701,18 @@ test("foreground: concurrent calls serialize (cd safety)", async () => {
 	assert.ok(elapsed >= 1100, `serialized total should be ~1.2s, was ${elapsed}ms`);
 });
 
+test("non-ASCII text survives PowerShell, native commands and background jobs", async () => {
+	const h = makeHarness();
+	const text = "中文 日本語 한국어 ✓ 😀";
+	const native = `const fs=require('fs');fs.writeSync(1,process.argv[1]+'\\n')`;
+	const command = `Write-Output '${text}'; & '${process.execPath}' -e "${native}" '${text}'`;
+	const foreground = textOf(await h.call("pwsh", { command }));
+	assert.equal(foreground.split("\n").filter((line) => line === text).length, 2, foreground);
+	await h.call("pwsh", { command, run_in_background: true });
+	const background = textOf(await h.call("pwsh_job", { action: "wait", id: "bg-1" }));
+	assert.equal(background.split("\n").filter((line) => line === text).length, 2, background);
+});
+
 test("foreground: no output yields placeholder", async () => {
 	const h = makeHarness();
 	const r = await h.call("pwsh", { command: "$null" });
