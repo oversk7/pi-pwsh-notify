@@ -1,7 +1,8 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { join } from "node:path";
+import { win32 } from "node:path";
 
 const PROBE_TIMEOUT_MS = 5_000;
+const TASKKILL_TIMEOUT_MS = 5_000;
 const RUNTIME_ENV = "PI_PWSH_NOTIFY_EXECUTABLE";
 
 export const POWERSHELL_RUNTIME_ENV = RUNTIME_ENV;
@@ -11,11 +12,28 @@ export interface PowerShellRuntime {
 	version: string;
 }
 
-function uniqueCandidates(values: Array<string | undefined>): string[] {
+function unquote(value: string): string {
+	const trimmed = value.trim();
+	return trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1).trim() : trimmed;
+}
+
+/** `C:\...` only. win32.isAbsolute also accepts `\tools`, which lands on the current drive. */
+function isDrivePath(path: string): boolean {
+	return /^[a-zA-Z]:[\\/]/.test(path);
+}
+
+function isUncPath(path: string): boolean {
+	return /^[\\/]{2}[^\\/?.]/.test(path);
+}
+
+function drivePaths(values: Array<string | undefined>): string[] {
+	return values.map((value) => unquote(value ?? "")).filter(isDrivePath);
+}
+
+function uniqueCandidates(values: string[]): string[] {
 	const seen = new Set<string>();
 	const result: string[] = [];
 	for (const value of values) {
-		if (!value) continue;
 		const key = value.toLowerCase();
 		if (seen.has(key)) continue;
 		seen.add(key);
@@ -24,24 +42,41 @@ function uniqueCandidates(values: Array<string | undefined>): string[] {
 	return result;
 }
 
-function pathCandidates(env: NodeJS.ProcessEnv): string[] {
-	const explicit = env[RUNTIME_ENV]?.trim();
-	if (explicit) return [explicit];
-
-	const where = spawnSync("where.exe", ["pwsh.exe"], {
-		encoding: "utf8",
-		timeout: PROBE_TIMEOUT_MS,
-		windowsHide: true,
-	});
-	const fromPath = where.status === 0 ? where.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) : [];
+/**
+ * Absolute PowerShell 7 candidates in preference order. Node searches the cwd
+ * first for an unqualified name, so nothing here may depend on it: no
+ * where.exe, no bare pwsh.exe, no relative or empty PATH entries.
+ *
+ * Machine-wide installs outrank PATH, which a session can inherit from a
+ * project. UNC PATH entries are skipped because probing one blocks startup on a
+ * dead share and sends credentials to whichever host PATH names; the explicit
+ * override can still point at a share deliberately.
+ */
+export function powerShellCandidates(env: NodeJS.ProcessEnv = process.env): string[] {
+	const configured = env[RUNTIME_ENV]?.trim();
+	if (configured) {
+		const explicit = unquote(configured);
+		if (!isDrivePath(explicit) && !isUncPath(explicit)) {
+			throw new Error(`${RUNTIME_ENV} must be an absolute path such as C:\\...\\pwsh.exe, got: ${configured}.`);
+		}
+		return [win32.normalize(explicit)];
+	}
 	return uniqueCandidates([
-		...fromPath,
-		"pwsh.exe",
-		env.ProgramFiles ? join(env.ProgramFiles, "PowerShell", "7", "pwsh.exe") : undefined,
-		env.LOCALAPPDATA ? join(env.LOCALAPPDATA, "Microsoft", "WindowsApps", "pwsh.exe") : undefined,
+		...drivePaths([env.ProgramW6432, env.ProgramFiles, env["ProgramFiles(x86)"]]).map((root) =>
+			win32.join(root, "PowerShell", "7", "pwsh.exe"),
+		),
+		...drivePaths((env.Path ?? env.PATH ?? "").split(win32.delimiter)).map((directory) =>
+			win32.join(directory, "pwsh.exe"),
+		),
+		...drivePaths([env.LOCALAPPDATA]).map((directory) =>
+			win32.join(directory, "Microsoft", "WindowsApps", "pwsh.exe"),
+		),
 	]);
 }
 
+// Candidates go straight to the probe: existsSync reports false for the Store
+// install's App Execution Alias even though it launches, and a missing file
+// fails with ENOENT in well under a millisecond.
 function probe(executable: string, env: NodeJS.ProcessEnv): PowerShellRuntime | undefined {
 	const script =
 		"[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); " +
@@ -50,6 +85,8 @@ function probe(executable: string, env: NodeJS.ProcessEnv): PowerShellRuntime | 
 		executable,
 		["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
 		{
+			// Keep the project directory out of the probe's DLL search path.
+			cwd: win32.dirname(executable),
 			encoding: "utf8",
 			env,
 			timeout: PROBE_TIMEOUT_MS,
@@ -65,7 +102,7 @@ function probe(executable: string, env: NodeJS.ProcessEnv): PowerShellRuntime | 
 }
 
 export function resolvePowerShell7(env: NodeJS.ProcessEnv = process.env): PowerShellRuntime {
-	const candidates = pathCandidates(env);
+	const candidates = powerShellCandidates(env);
 	for (const executable of candidates) {
 		const runtime = probe(executable, env);
 		if (runtime) return runtime;
@@ -143,9 +180,18 @@ function isProcessRunning(pid: number): boolean {
 	}
 }
 
-export function killProcessTree(pid: number): void {
-	const result = spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+/** A relative SystemRoot/WINDIR is ignored rather than resolved against the cwd. */
+function systemDirectory(env: NodeJS.ProcessEnv): string {
+	const [windows = "C:\\Windows"] = drivePaths([env.SystemRoot, env.WINDIR]);
+	return win32.join(windows, "System32");
+}
+
+export function killProcessTree(pid: number, env: NodeJS.ProcessEnv = process.env): void {
+	const directory = systemDirectory(env);
+	const result = spawnSync(win32.join(directory, "taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
+		cwd: directory,
 		encoding: "utf8",
+		timeout: TASKKILL_TIMEOUT_MS,
 		windowsHide: true,
 	});
 	if (result.status !== 0 && isProcessRunning(pid)) {

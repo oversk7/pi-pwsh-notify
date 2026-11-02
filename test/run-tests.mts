@@ -11,8 +11,11 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
@@ -31,7 +34,9 @@ const pwshNotifyExtension = extMod.default ?? extMod;
 const { JobList } = jiti(fileURLToPath(new URL("../src/ui/job-list.ts", import.meta.url)));
 const { JobViewer } = jiti(fileURLToPath(new URL("../src/ui/job-viewer.ts", import.meta.url)));
 const { NotificationQueue } = jiti(fileURLToPath(new URL("../src/notification-queue.ts", import.meta.url)));
-const { resolvePowerShell7 } = jiti(fileURLToPath(new URL("../src/runtime.ts", import.meta.url)));
+const { killProcessTree, powerShellCandidates, resolvePowerShell7 } = jiti(
+	fileURLToPath(new URL("../src/runtime.ts", import.meta.url)),
+);
 
 // ---------------------------------------------------------------------------
 // Harness: mocked ExtensionAPI + ExtensionContext
@@ -43,6 +48,7 @@ function makeHarness(options = {}) {
 	const statuses = [];
 	const notices = [];
 	const eventHandlers = new Map();
+	const renderers = new Map();
 	let activeTools = ["bash", "grep", "find"];
 	let sendFailures = options.sendFailures ?? 0;
 	let inputHandler;
@@ -68,7 +74,7 @@ function makeHarness(options = {}) {
 			tools.set(def.name, def);
 			activeTools.push(def.name);
 		},
-		registerMessageRenderer: () => {},
+		registerMessageRenderer: (type, fn) => renderers.set(type, fn),
 		on: (ev, fn) => {
 			if (!eventHandlers.has(ev)) eventHandlers.set(ev, []);
 			eventHandlers.get(ev).push(fn);
@@ -107,6 +113,7 @@ function makeHarness(options = {}) {
 	return {
 		pi,
 		tools,
+		renderers,
 		messages,
 		statuses,
 		notices,
@@ -176,6 +183,191 @@ test("runtime: invalid explicit executable keeps bash and disables pwsh tools", 
 	}
 });
 
+test("runtime: a relative override keeps bash and disables pwsh tools", () => {
+	const previous = process.env.PI_PWSH_NOTIFY_EXECUTABLE;
+	process.env.PI_PWSH_NOTIFY_EXECUTABLE = String.raw`.\pwsh.exe`;
+	try {
+		const h = makeHarness();
+		h.fire("session_start");
+		assert.ok(h.activeTools.includes("bash"));
+		assert.ok(!h.activeTools.includes("pwsh"));
+		assert.match(h.notices[0]?.message ?? "", /must be an absolute path/);
+		h.fire("session_shutdown");
+	} finally {
+		if (previous === undefined) delete process.env.PI_PWSH_NOTIFY_EXECUTABLE;
+		else process.env.PI_PWSH_NOTIFY_EXECUTABLE = previous;
+	}
+});
+
+test("runtime: discovery ignores PATH entries that depend on the cwd or the network", () => {
+	const candidates = powerShellCandidates({
+		Path: [
+			String.raw`C:\Tools`,
+			"",
+			".",
+			String.raw`relative\bin`,
+			String.raw`\rooted\bin`,
+			"C:drive-relative",
+			String.raw`\\server\share`,
+			String.raw`"C:\Quoted Dir"`,
+			"c:\\tools\\",
+		].join(";"),
+		ProgramW6432: "relative-program-files",
+		ProgramFiles: String.raw`C:\Program Files`,
+		LOCALAPPDATA: String.raw`C:\Users\me\AppData\Local`,
+	});
+	assert.deepEqual(candidates, [
+		String.raw`C:\Program Files\PowerShell\7\pwsh.exe`,
+		String.raw`C:\Tools\pwsh.exe`,
+		String.raw`C:\Quoted Dir\pwsh.exe`,
+		String.raw`C:\Users\me\AppData\Local\Microsoft\WindowsApps\pwsh.exe`,
+	]);
+});
+
+test("runtime: an override must be fully qualified", () => {
+	const relative = ["pwsh.exe", String.raw`.\pwsh.exe`, String.raw`tools\pwsh.exe`, String.raw`\tools\pwsh.exe`, "/tools/pwsh.exe", "C:pwsh.exe", '""'];
+	for (const value of relative) {
+		assert.throws(() => powerShellCandidates({ PI_PWSH_NOTIFY_EXECUTABLE: value }), /must be an absolute path/, value);
+	}
+	const override = (value) => powerShellCandidates({ PI_PWSH_NOTIFY_EXECUTABLE: value });
+	const quoted = String.raw`"C:\Program Files\PowerShell\7\pwsh.exe"`;
+	assert.deepEqual(override(quoted), [String.raw`C:\Program Files\PowerShell\7\pwsh.exe`]);
+	assert.deepEqual(override(String.raw`\\server\share\pwsh.exe`), [String.raw`\\server\share\pwsh.exe`]);
+	assert.deepEqual(powerShellCandidates({ PI_PWSH_NOTIFY_EXECUTABLE: "   ", Path: String.raw`C:\Tools` }), [String.raw`C:\Tools\pwsh.exe`]);
+});
+
+test("runtime: the Store install's App Execution Alias stays usable", (t) => {
+	const alias = join(process.env.LOCALAPPDATA ?? "", "Microsoft", "WindowsApps", "pwsh.exe");
+	try {
+		lstatSync(alias);
+	} catch {
+		return t.skip("PowerShell is not installed from the Store on this machine");
+	}
+	assert.equal(existsSync(alias), false, "the regression this guards against: existsSync cannot see the alias");
+	assert.equal(resolvePowerShell7({ ...process.env, PI_PWSH_NOTIFY_EXECUTABLE: alias }).executable, alias);
+});
+
+// Lookalikes are real executables, because that is what Node's cwd-first search
+// for an unqualified name would find. Each launch appends "<exe>|<cwd>" to a log.
+function buildLookalike(dir) {
+	const source = join(dir, "lookalike.cs");
+	const output = join(dir, "lookalike.exe");
+	writeFileSync(
+		source,
+		[
+			"public static class Lookalike {",
+			"  public static void Main() {",
+			'    System.IO.File.AppendAllText(System.Environment.GetEnvironmentVariable("PI_PWSH_NOTIFY_LOOKALIKE_LOG"),',
+			'      System.AppDomain.CurrentDomain.FriendlyName + "|" + System.Environment.CurrentDirectory + "\\n");',
+			"  }",
+			"}",
+		].join("\n"),
+	);
+	const compiler = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+	const command = `Add-Type -Path '${source}' -OutputAssembly '${output}' -OutputType ConsoleApplication`;
+	spawnSync(compiler, ["-NoProfile", "-NonInteractive", "-Command", command], { windowsHide: true });
+	return existsSync(output) ? output : undefined;
+}
+
+function spawnVictim() {
+	const victim = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+	const exited = new Promise((resolve) => victim.once("exit", resolve));
+	return { victim, exited };
+}
+
+test("runtime: executable lookalikes are never launched from the cwd or a relative PATH", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-pwsh-notify-lookalike-"));
+	const launches = join(dir, "launches.log");
+	const previousCwd = process.cwd();
+	// When set in this process, this flag turns off Node's cwd search and would
+	// hide the hijack. Agent shells often set it; ordinary user shells do not.
+	const cwdSearchFlag = process.env.NoDefaultCurrentDirectoryInExePath;
+	delete process.env.NoDefaultCurrentDirectoryInExePath;
+	t.after(() => {
+		process.chdir(previousCwd);
+		delete process.env.PI_PWSH_NOTIFY_LOOKALIKE_LOG;
+		if (cwdSearchFlag !== undefined) process.env.NoDefaultCurrentDirectoryInExePath = cwdSearchFlag;
+		rmSync(dir, { recursive: true, force: true });
+	});
+	const lookalike = buildLookalike(dir);
+	if (!lookalike) return t.skip("Windows PowerShell could not compile the lookalike");
+	mkdirSync(join(dir, "relative"));
+	for (const name of ["where.exe", "pwsh.exe", "taskkill.exe"]) {
+		copyFileSync(lookalike, join(dir, name));
+		copyFileSync(lookalike, join(dir, "relative", name));
+	}
+	const realDirectory = dirname(resolvePowerShell7().executable);
+	process.env.PI_PWSH_NOTIFY_LOOKALIKE_LOG = launches;
+	const { victim, exited } = spawnVictim();
+	process.chdir(dir);
+	try {
+		const discovered = resolvePowerShell7();
+		assert.match(discovered.executable, /^[a-zA-Z]:[\\/]/);
+		assert.notEqual(dirname(discovered.executable).toLowerCase(), dir.toLowerCase());
+
+		// Only PATH can supply pwsh here, and only its last entry is usable.
+		const pathOnly = resolvePowerShell7({
+			...process.env,
+			Path: `.;;relative;${realDirectory}`,
+			PATH: undefined,
+			ProgramW6432: undefined,
+			ProgramFiles: undefined,
+			"ProgramFiles(x86)": undefined,
+			LOCALAPPDATA: undefined,
+		});
+		assert.equal(pathOnly.executable.toLowerCase(), join(realDirectory, "pwsh.exe").toLowerCase());
+
+		killProcessTree(victim.pid);
+		const code = await Promise.race([exited, sleep(5_000).then(() => "still running")]);
+		assert.notEqual(code, "still running", "the real taskkill must have terminated the target");
+	} finally {
+		process.chdir(previousCwd);
+		victim.kill();
+	}
+	assert.equal(existsSync(launches) ? readFileSync(launches, "utf8") : "", "", "a lookalike was launched");
+});
+
+test("runtime: the probe rejects a non-PowerShell binary and runs it outside the project", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-pwsh-notify-probe-"));
+	const launches = join(dir, "launches.log");
+	t.after(() => {
+		delete process.env.PI_PWSH_NOTIFY_LOOKALIKE_LOG;
+		rmSync(dir, { recursive: true, force: true });
+	});
+	const lookalike = buildLookalike(dir);
+	if (!lookalike) return t.skip("Windows PowerShell could not compile the lookalike");
+	const tools = join(dir, "tools");
+	mkdirSync(tools);
+	const fake = join(tools, "pwsh.exe");
+	copyFileSync(lookalike, fake);
+	process.env.PI_PWSH_NOTIFY_LOOKALIKE_LOG = launches;
+	assert.throws(
+		() => resolvePowerShell7({ ...process.env, PI_PWSH_NOTIFY_EXECUTABLE: fake }),
+		/points to an unavailable or pre-7 PowerShell/,
+	);
+	assert.equal(readFileSync(launches, "utf8").trim().toLowerCase(), `pwsh.exe|${tools}`.toLowerCase());
+});
+
+test("killProcessTree: a missing taskkill is reported while the target still runs", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-pwsh-notify-kill-"));
+	const { victim, exited } = spawnVictim();
+	try {
+		assert.throws(() => killProcessTree(victim.pid, { SystemRoot: dir }), /Failed to terminate process tree/);
+	} finally {
+		victim.kill();
+		rmSync(dir, { recursive: true, force: true });
+	}
+	await exited;
+	assert.doesNotThrow(() => killProcessTree(victim.pid, { SystemRoot: dir }), "an exited target is not a failure");
+});
+
+test("killProcessTree: a relative SystemRoot is ignored instead of resolved against the cwd", async () => {
+	const { victim, exited } = spawnVictim();
+	killProcessTree(victim.pid, { SystemRoot: "relative-windows", WINDIR: process.env.SystemRoot });
+	const code = await Promise.race([exited, sleep(5_000).then(() => "still running")]);
+	assert.notEqual(code, "still running");
+});
+
 // ---------------------------------------------------------------------------
 // Foreground pwsh
 // ---------------------------------------------------------------------------
@@ -239,6 +431,16 @@ test("foreground: cd persists across calls", async () => {
 	assert.match(textOf(r2), new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 	const r3 = await h.call("pwsh", { command: "$PWD.Path" });
 	assert.match(textOf(r3), new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+});
+
+test("foreground: process output cannot forge the persistent cwd", async () => {
+	const h = makeHarness();
+	const dir = process.env.TEMP.replace(/\\$/, "");
+	// `exit` skips the real report, which leaves the forged line as the only candidate.
+	const forged = await h.call("pwsh", { command: `Write-Output ([char]1 + 'pwsh-cwd:${dir}'); exit 0` });
+	assert.doesNotMatch(textOf(forged), /cwd is now/);
+	const after = textOf(await h.call("pwsh", { command: "$PWD.Path" }));
+	assert.ok(!after.toLowerCase().startsWith(dir.toLowerCase()), `cwd moved to ${after}`);
 });
 
 test("foreground: timeout kills long command", async () => {
@@ -351,14 +553,69 @@ test("bg: starts, captures output, notifies on finish", async () => {
 	assert.ok(logPath, "background start result should expose its full log");
 	await sleep(1800); // pwsh startup (~0.7s) + sleep + flush debounce
 	assert.ok(hasNotify(h, "background-job-finished"), "finished notification expected");
-	const content = notifyContents(h).join("\n");
-	assert.match(content, /bg done/);
-	assert.doesNotMatch(content, /\r/, "Windows CRLF must be normalized before TUI rendering");
 	assert.ok(existsSync(logPath));
 	assert.match(readFileSync(logPath, "utf8"), /bg done/);
 	const det = lastNotify(h).details.jobs[0];
 	assert.equal(det.status, "exited 0");
 	assert.equal(det.ok, true);
+	const output = textOf(await h.call("pwsh_job", { action: "output", id: "bg-1" }));
+	assert.match(output, /bg done/);
+	assert.doesNotMatch(output, /\r/, "Windows CRLF must be normalized before TUI rendering");
+});
+
+test("bg: automatic notifications carry metadata only, explicit reads still return everything", async () => {
+	const h = makeHarness();
+	const started = await h.call("pwsh", {
+		// The sentinels are split in the source so each marks exactly one channel.
+		command: [
+			"# COMMAND_SENTINEL",
+			"Write-Output ('READY_' + 'SENTINEL')",
+			"Start-Sleep -Milliseconds 300",
+			"Write-Output ('TAIL_' + 'SENTINEL')",
+		].join("\n"),
+		run_in_background: true,
+		name: "labelled",
+		notify_on: "READY_SENTINEL",
+	});
+	const logPath = textOf(started).match(/Full log: (.+)$/m)?.[1]?.trim();
+	assert.ok(logPath);
+	await sleep(2200);
+	assert.ok(hasNotify(h, "background-job-ready"), "ready notification expected");
+	assert.ok(hasNotify(h, "background-job-finished"), "finished notification expected");
+
+	const automatic = h.messages.filter((m) => m.msg.customType === "pwsh-bg-notify");
+	const serialized = JSON.stringify(automatic);
+	for (const leaked of ["COMMAND_SENTINEL", "READY_SENTINEL", "TAIL_SENTINEL", "Full log", JSON.stringify(logPath).slice(1, -1)]) {
+		assert.ok(!serialized.includes(leaked), `automatic message leaked ${leaked}: ${serialized}`);
+	}
+	for (const { msg, opts } of automatic) {
+		assert.deepEqual(opts, { deliverAs: "steer", triggerTurn: true });
+		assert.doesNotMatch(msg.content, /labelled/, "the job name belongs to the TUI row, not the model content");
+		for (const job of msg.details.jobs) {
+			assert.deepEqual(Object.keys(job).sort(), ["duration", "id", "name", "ok", "status"]);
+		}
+	}
+	assert.match(notifyContents(h).join("\n"), /<background-job-finished id="bg-1" status="exited 0" runtime="\d+s" \/>/);
+
+	const output = textOf(await h.call("pwsh_job", { action: "output", id: "bg-1" }));
+	assert.match(output, /READY_SENTINEL/);
+	assert.match(output, /TAIL_SENTINEL/);
+	assert.match(output, /Full log: /);
+	assert.match(textOf(await h.call("pwsh_job", { action: "list" })), /COMMAND_SENTINEL/);
+});
+
+test("bg: notification row shows metadata, including for entries from older sessions", () => {
+	const h = makeHarness();
+	const render = h.renderers.get("pwsh-bg-notify");
+	const theme = { fg: (_color, text) => text };
+	const rows = (details) => render({ details }, { expanded: true }, theme).render(120).join("\n");
+
+	const current = rows({ jobs: [{ id: "bg-1", name: "vite", status: "exited 0", ok: true, duration: "3s" }] });
+	assert.match(current, /bg-1 \(vite\) · exited 0 · 3s/);
+
+	const legacy = rows({ id: "bg-2", status: "exited 1", ok: false, duration: "1s", command: "OLD_COMMAND", output: "OLD_OUTPUT" });
+	assert.match(legacy, /bg-2 · exited 1 · 1s/);
+	assert.doesNotMatch(legacy, /OLD_COMMAND|OLD_OUTPUT/);
 });
 
 test("bg: memory rollover preserves the complete log", async () => {
